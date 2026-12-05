@@ -194,16 +194,17 @@ describe("edge cases", () => {
     expect(() => retryNode(runId, runNodes(runId).find((n) => n.stage === "script")!.id)).toThrow();
   });
 
-  it("budget guard aborts the run when the cap is exceeded", async () => {
+  it("has no spend cap: a tiny runCapUsd is ignored, the run completes, and its spend is tracked", async () => {
     const { runId } = createRun({ kind: "pipeline", briefId: withNotes("budget test"), specs: [all("openai"), all("gemini")], runCapUsd: 0.05 });
     await wait(runId);
     const run = getRun(runId)!;
-    expect(run.status).toBe("aborted_budget");
-    expect(JSON.parse(run.config).abortReason).toMatch(/Budget guard/);
+    expect(run.status).toBe("completed");
+    expect(JSON.parse(run.config).abortReason).toBeUndefined();
     const nodes = runNodes(runId);
-    expect(nodes.some((n) => n.status === "cancelled")).toBe(true);
+    expect(nodes.some((n) => n.status === "cancelled")).toBe(false);
     expect(nodes.some((n) => n.status === "running" || n.status === "pending")).toBe(false);
-    expect(run.spendUsd).toBeLessThan(1);
+    expect(run.spendUsd).toBeGreaterThan(0.05);
+    expect(run.spendUsd).toBeCloseTo(nodes.reduce((a, n) => a + n.costUsd, 0), 6);
   });
 
   it("a run can be cancelled mid-flight", async () => {

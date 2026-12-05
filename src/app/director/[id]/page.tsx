@@ -65,7 +65,7 @@ export default function DirectorRunPage() {
           <span className="flex flex-wrap items-center gap-2">
             <StatusBadge status={run.status} />
             <span>step: {run.phase}</span>
-            <span>· spent {usd(run.spendUsd)} of ~{usd(run.estimate?.totalUsd ?? 0, 2)} est. (cap {usd(run.config.runCapUsd, 2)})</span>
+            <span>· spent {usd(run.spendUsd)} of ~{usd(run.estimate?.totalUsd ?? 0, 2)} est.</span>
             <span>· {run.config.style}</span>
             <span>· started {when(run.createdAt)}</span>
           </span>

@@ -15,7 +15,8 @@ export interface DirectorConfig {
   vendors: DirectorVendors;
   models: { script: string; image: string; video: string };
   style: DirectorStyle;
-  runCapUsd: number;
+  /** only on runs made before the cap was removed (2026-12-05); never enforced now */
+  runCapUsd?: number;
   /** allowed shot length: at least 4 s and within the video model's clip range */
   shotSec: { min: number; max: number };
   /** regenerations allowed after a failed check (the user's rule: one) */

@@ -15,7 +15,6 @@ export function PlanDialog({ open, onClose, request, onCreated }: Props) {
   const [plan, setPlan] = useState<any>(null);
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [cap, setCap] = useState(5);
   const [maxP, setMaxP] = useState(24);
   const [creating, setCreating] = useState(false);
 
@@ -23,19 +22,19 @@ export function PlanDialog({ open, onClose, request, onCreated }: Props) {
     if (!open || !request) { setPlan(null); return; }
     let dead = false;
     setErr(null); setLoading(true);
-    api("/api/plan", { method: "POST", json: { ...request, runCapUsd: cap, maxPipelines: maxP } })
+    api("/api/plan", { method: "POST", json: { ...request, maxPipelines: maxP } })
       .then((p) => !dead && setPlan(p))
       .catch((e) => !dead && setErr((e as Error).message))
       .finally(() => !dead && setLoading(false));
     return () => { dead = true; };
-  }, [open, request, cap, maxP]);
+  }, [open, request, maxP]);
 
   const nBriefs = Array.isArray((request as any)?.briefIds) ? (request as any).briefIds.length : 1;
 
   async function confirm() {
     setCreating(true); setErr(null);
     try {
-      const r = await api("/api/runs", { method: "POST", json: { ...request, runCapUsd: cap, maxPipelines: maxP } });
+      const r = await api("/api/runs", { method: "POST", json: { ...request, maxPipelines: maxP } });
       onCreated(r);
     } catch (e) { setErr((e as Error).message); } finally { setCreating(false); }
   }
@@ -72,16 +71,15 @@ export function PlanDialog({ open, onClose, request, onCreated }: Props) {
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="label" htmlFor="cap">Hard budget cap for this run (USD)</label>
-                <input id="cap" type="number" min={0.01} step={0.5} className="field" value={cap} onChange={(e) => setCap(Math.max(0.01, Number(e.target.value) || 0.01))} />
-                <p className="mt-1 text-xs text-muted">The run aborts the moment spend would exceed this. Monthly: {usd(plan.meta.monthlySpentUsd, 2)} of {usd(plan.meta.monthlyBudgetUsd, 2)} real spend used.</p>
+                <div className="label">Estimated cost</div>
+                <div className="text-lg font-semibold text-white">{usd(t.estCostUsd, 2)}</div>
+                <p className="mt-1 text-xs text-muted">No spend cap: the run shows what it has spent as it goes. Monthly: {usd(plan.meta.monthlySpentUsd, 2)} of {usd(plan.meta.monthlyBudgetUsd, 2)} real spend used.</p>
               </div>
               <div>
                 <label className="label" htmlFor="maxp">Max pipelines</label>
                 <input id="maxp" type="number" min={1} max={200} className="field" value={maxP} onChange={(e) => setMaxP(Math.max(1, Number(e.target.value) || 1))} />
               </div>
             </div>
-            {plan.meta.willExceedCap && <Notice tone="bad">The estimated cost ({usd(t.estCostUsd, 2)}) is above the cap ({usd(cap, 2)}). The run would be aborted part-way. Raise the cap or reduce the plan.</Notice>}
           </>
         )}
         <div className="flex justify-end gap-2">

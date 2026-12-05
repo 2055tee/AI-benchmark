@@ -23,7 +23,6 @@ export default function DirectorPage() {
   const [briefId, setBriefId] = useState("");
   const [vendors, setVendors] = useState<Vendors>({ script: "anthropic", image: "openai", video: "bytedance" });
   const [style, setStyle] = useState<"realistic" | "creative">("realistic");
-  const [cap, setCap] = useState(5);
   const [plan, setPlan] = useState<any>(null);
   const [planError, setPlanError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -35,18 +34,18 @@ export default function DirectorPage() {
   useEffect(() => {
     if (!briefId) return;
     let live = true;
-    api("/api/director/plan", { method: "POST", json: { briefId, vendors, style, runCapUsd: cap } })
+    api("/api/director/plan", { method: "POST", json: { briefId, vendors, style } })
       .then((p) => live && (setPlan(p), setPlanError(null)))
       .catch((e) => live && (setPlan(null), setPlanError(e.message)));
     return () => {
       live = false;
     };
-  }, [briefId, vendors, style, cap]);
+  }, [briefId, vendors, style]);
 
   const start = async () => {
     setBusy(true);
     try {
-      const r = await api<{ runId: string }>("/api/director/runs", { method: "POST", json: { briefId, vendors, style, runCapUsd: cap } });
+      const r = await api<{ runId: string }>("/api/director/runs", { method: "POST", json: { briefId, vendors, style } });
       router.push(`/director/${r.runId}`);
     } catch (e) {
       setPlanError((e as Error).message);
@@ -55,7 +54,6 @@ export default function DirectorPage() {
   };
 
   const anyReal = plan && Object.values(plan.mocked as Record<string, boolean>).some((m) => !m);
-  const overCap = plan && plan.estimate.totalUsd > cap;
   const overMonth = plan && anyReal && plan.estimate.totalUsd > plan.monthly.leftUsd;
 
   return (
@@ -107,10 +105,6 @@ export default function DirectorPage() {
                 ))}
               </div>
             </div>
-            <div>
-              <label className="label" htmlFor="cap">Run cap (USD)</label>
-              <input id="cap" type="number" min={0.5} step={0.5} className="field" value={cap} onChange={(e) => setCap(Number(e.target.value) || 0)} />
-            </div>
           </div>
 
           <div className="mt-5 rounded-lg border border-line bg-bg/60 p-4 text-sm">
@@ -152,7 +146,6 @@ export default function DirectorPage() {
                 ))}
                 {anyReal && <span className="chip border-line text-muted">month: {usd(plan.monthly.spentUsd, 2)} of {usd(plan.monthly.budgetUsd, 2)} spent</span>}
               </div>
-              {overCap && <div className="mt-3"><Notice tone="warn">The estimate is above the run cap: the run will stop when it reaches {usd(cap, 2)}.</Notice></div>}
               {overMonth && <div className="mt-3"><Notice tone="warn">The estimate is above what is left of this month&apos;s budget ({usd(plan.monthly.leftUsd, 2)}).</Notice></div>}
             </div>
           )}

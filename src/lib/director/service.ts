@@ -14,12 +14,11 @@ import { MAX_SHOTS, firstShotId, shotRange, unitsOf, type Scene } from "./script
 import type { Breakdown, DirectorScript } from "./schemas";
 import type { DirectorConfig, DirectorEstimate, DirectorStyle, DirectorVendors } from "./types";
 
-export const DEFAULT_DIRECTOR_CAP_USD = 5;
-
 export interface DirectorRequest {
   briefId: string;
   vendors: DirectorVendors;
   style?: DirectorStyle;
+  /** ignored: runs have no spend cap any more (the field is accepted so older callers keep working) */
   runCapUsd?: number;
   name?: string;
   /** "scene" (default) or "shot" */
@@ -41,7 +40,6 @@ export function directorConfig(req: DirectorRequest): DirectorConfig {
     vendors: req.vendors,
     models: modelIds(req.vendors),
     style: req.style === "creative" ? "creative" : "realistic",
-    runCapUsd: req.runCapUsd && req.runCapUsd > 0 ? req.runCapUsd : DEFAULT_DIRECTOR_CAP_USD,
     shotSec: shotRange(vp.minClipSec, vp.maxClipSec),
     maxRegenerations: 1,
     unit: req.unit === "shot" ? "shot" : "scene",
@@ -131,7 +129,7 @@ const REUSED_STEP = /^(script|sheet:|ref:|keyframe:)/;
  * (copied at $0, same images), and only writes a new shot breakdown and new clips with `video`.
  * Both ads then differ only in the video model.
  */
-export function rerunWithVideo(sourceRunId: string, video: Vendor, runCapUsd?: number, unit?: "shot" | "scene"): { runId: string } {
+export function rerunWithVideo(sourceRunId: string, video: Vendor, unit?: "shot" | "scene"): { runId: string } {
   const db = getDb();
   const src = db.select().from(directorRuns).where(eq(directorRuns.id, sourceRunId)).get();
   if (!src) throw new PlanError("Run not found");
@@ -139,7 +137,7 @@ export function rerunWithVideo(sourceRunId: string, video: Vendor, runCapUsd?: n
   const srcCfg = JSON.parse(src.config) as DirectorConfig;
   const brief = JSON.parse(src.briefSnapshot) as Brief;
   if (!stepOutput(sourceRunId, "script")) throw new PlanError("That run has no script to reuse");
-  const cfg = directorConfig({ briefId: src.briefId, vendors: { ...srcCfg.vendors, video }, style: srcCfg.style, runCapUsd: runCapUsd ?? srcCfg.runCapUsd, useCraftText: srcCfg.useCraftText });
+  const cfg = directorConfig({ briefId: src.briefId, vendors: { ...srcCfg.vendors, video }, style: srcCfg.style, useCraftText: srcCfg.useCraftText });
   // keep the source's shot lengths valid: the new video model must allow them
   cfg.shotSec = srcCfg.shotSec;
   cfg.unit = unit ?? cfg.unit;

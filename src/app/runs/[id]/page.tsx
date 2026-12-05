@@ -58,7 +58,6 @@ export default function RunView() {
   const done = snap.nodes.filter((n: any) => !ACTIVE.has(n.status)).length;
   const running = run.status === "running";
   const staleCount = snap.nodes.filter((n: any) => n.stale).length;
-  const cap = run.config?.runCapUsd;
   const node = nodeId ? nodeById.get(nodeId) : null;
 
   async function act(fn: () => Promise<unknown>) {
@@ -90,7 +89,7 @@ export default function RunView() {
           <div className="mt-2 h-2 overflow-hidden rounded-full bg-bg" role="progressbar" aria-valuenow={done} aria-valuemax={total} aria-label="Run progress"><div className="h-full rounded-full bg-accent transition-all" style={{ width: `${total ? (done / total) * 100 : 0}%` }} /></div>
           <div className="mt-2 flex flex-wrap gap-1.5">{Object.entries(snap.counts as Record<string, number>).map(([k, v]) => <span key={k} className="text-xs text-muted">{v} {k}</span>)}</div>
         </div>
-        <div className="card p-4"><div className="text-xs text-muted">Spend</div><div className="text-xl font-semibold text-white">{usd(run.spendUsd)}</div><div className="text-xs text-muted">{cap ? `cap ${usd(cap, 2)}` : ""}</div></div>
+        <div className="card p-4"><div className="text-xs text-muted">Spend</div><div className="text-xl font-semibold text-white">{usd(run.spendUsd)}</div><div className="text-xs text-muted">{run.estimate?.estCostUsd ? `est. ${usd(run.estimate.estCostUsd, 2)}` : ""}</div></div>
         <div className="card p-4"><div className="text-xs text-muted">Pipelines</div><div className="text-xl font-semibold text-white">{snap.pipelines.length}</div><div className="text-xs text-muted">{run.estimate ? `est ${usd(run.estimate.estCostUsd, 2)}` : ""}</div></div>
       </div>
 

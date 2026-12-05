@@ -6,14 +6,12 @@ import { and, desc, eq, inArray } from "drizzle-orm";
 import { getDb } from "@/lib/db/client";
 import { artifacts, directorNotes, directorRuns, directorSteps } from "@/lib/db/schema";
 import { MODELS } from "@/config/models";
-import { getAdapter, isVendorMock } from "@/lib/providers";
+import { getAdapter } from "@/lib/providers";
 import { CancelledError, RefusalError, type VideoImage } from "@/lib/providers/types";
 import { MIME_BY_EXT, mediaPath, saveMedia } from "@/lib/media";
 import { appendEndCard } from "@/lib/endcard";
 import { BudgetGuard } from "@/lib/pipeline/budget";
-import { monthlyRealSpend } from "@/lib/pipeline/repo";
 import { bus, ensureRecorder } from "@/lib/pipeline/runner";
-import { getSettings } from "@/lib/settings";
 import type { AssetImage, Brief } from "@/lib/pipeline/types";
 import type { z } from "zod";
 import {
@@ -99,11 +97,8 @@ function loadCtx(runId: string, signal: AbortSignal): Ctx {
   const run = getDb().select().from(directorRuns).where(eq(directorRuns.id, runId)).get();
   if (!run) throw new Error("Director run not found");
   const cfg = JSON.parse(run.config) as DirectorConfig;
-  const real = [cfg.vendors.script, cfg.vendors.image, cfg.vendors.video].some((v) => !isVendorMock(v));
-  const guard = new BudgetGuard(
-    { runCapUsd: cfg.runCapUsd, real, monthlyBudgetUsd: getSettings().monthlyBudgetUsd, monthlySpentUsd: Math.max(0, monthlyRealSpend() - (real ? run.spendUsd : 0)) },
-    run.spendUsd,
-  );
+  // no cap: the guard only keeps count of what the run has spent
+  const guard = new BudgetGuard(run.spendUsd);
   return { runId, brief: JSON.parse(run.briefSnapshot), cfg, signal, guard };
 }
 

@@ -73,43 +73,28 @@ describe("vote skipping is excluded from all stats", () => {
   });
 });
 
-describe("budget guard", () => {
-  it("aborts when an estimate would exceed the run cap", () => {
-    const g = new BudgetGuard({ runCapUsd: 1 });
+describe("spend tracking (no cap)", () => {
+  it("never stops a run for its cost, and keeps count of what was spent", () => {
+    const g = new BudgetGuard(0.25);
     expect(g.allow(0.4)).toBe(true);
     g.record(0.4, 0.4);
-    expect(g.allow(0.5)).toBe(true);
-    g.record(0.5, 0.5);
+    expect(g.allow(5)).toBe(true); // an estimate far above anything used to be refused
+    g.record(7.5, 5);
     expect(g.aborted).toBe(false);
-    expect(g.allow(0.2)).toBe(false);
-    expect(g.aborted).toBe(true);
-    expect(g.reason).toMatch(/Budget guard/);
-    expect(g.allow(0.0001)).toBe(false); // stays aborted
+    expect(g.reason).toBe("");
+    expect(g.spent).toBeCloseTo(8.15);
+    expect(g.reserved).toBeCloseTo(0);
   });
 
-  it("reserves budget for in-flight work so parallel nodes cannot overshoot together", () => {
-    const g = new BudgetGuard({ runCapUsd: 1 });
-    expect(g.allow(0.6)).toBe(true); // in flight
-    expect(g.allow(0.6)).toBe(false); // would exceed with the reservation counted
-    expect(g.aborted).toBe(true);
-    const h = new BudgetGuard({ runCapUsd: 1 });
-    h.allow(0.6);
-    h.release(0.6); // failed work frees its reservation
-    expect(h.allow(0.9)).toBe(true);
-  });
-
-  it("aborts when actual spend overshoots", () => {
-    const g = new BudgetGuard({ runCapUsd: 1 });
-    g.record(1.5);
-    expect(g.aborted).toBe(true);
-  });
-
-  it("monthly budget only constrains real spend", () => {
-    const real = new BudgetGuard({ runCapUsd: 100, monthlyBudgetUsd: 20, monthlySpentUsd: 19.5, real: true });
-    expect(real.cap).toBeCloseTo(0.5);
-    expect(real.allow(1)).toBe(false);
-    const mock = new BudgetGuard({ runCapUsd: 100, monthlyBudgetUsd: 20, monthlySpentUsd: 19.5, real: false });
-    expect(mock.cap).toBe(100);
-    expect(mock.allow(1)).toBe(true);
+  it("reservations track work in flight and a failed call frees its own", () => {
+    const g = new BudgetGuard();
+    g.allow(0.6);
+    g.allow(0.6);
+    expect(g.reserved).toBeCloseTo(1.2);
+    g.release(0.6);
+    expect(g.reserved).toBeCloseTo(0.6);
+    g.record(0.5, 0.6);
+    expect(g.reserved).toBeCloseTo(0);
+    expect(g.spent).toBeCloseTo(0.5);
   });
 });

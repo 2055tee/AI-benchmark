@@ -165,16 +165,20 @@ describe("Director pipeline: full mock run", () => {
     expect(after.stitches.length).toBe(before.stitches.length + 1);
   });
 
-  it("the budget cap stops a run, and resume continues without redoing finished steps", async () => {
+  it("has no spend cap: a tiny runCapUsd is ignored, spend is still tracked, and resume never repeats a finished step", async () => {
     const id = createDirectorRun({ briefId, vendors: { ...VENDORS }, runCapUsd: 0.5 }).runId;
     await waitIdle(id);
-    const stopped = directorSnapshot(id)!;
-    expect(stopped.run.status).toBe("aborted_budget");
-    const scriptSteps = stopped.steps.filter((s) => s.key === "script:draft").length;
-    expect(scriptSteps).toBe(1);
-    resumeDirector(id); // still capped: stops again, but the script is not paid for twice
+    const done = directorSnapshot(id)!;
+    expect(done.run.status).toBe("completed");
+    expect(done.run.config.runCapUsd).toBeUndefined();
+    expect(done.run.spendUsd).toBeGreaterThan(0.5);
+    expect(done.run.estimate?.totalUsd).toBeGreaterThan(0);
+    expect(done.steps.filter((s) => s.key === "script:draft").length).toBe(1);
+    resumeDirector(id);
     await waitIdle(id);
-    expect(directorSnapshot(id)!.steps.filter((s) => s.key === "script:draft").length).toBe(1);
+    const again = directorSnapshot(id)!;
+    expect(again.steps.filter((s) => s.key === "script:draft").length).toBe(1);
+    expect(again.run.spendUsd).toBeCloseTo(done.run.spendUsd, 6);
   });
 });
 

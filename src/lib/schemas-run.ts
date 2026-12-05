@@ -13,7 +13,7 @@ export const runRequestSchema = z.object({
   specs: z.array(z.partialRecord(stage, vendor)).max(200).optional(),
   stage: stage.optional(),
   vendors: z.array(vendor).optional(),
-  runCapUsd: z.coerce.number().min(0.01).max(1000).optional(),
+  runCapUsd: z.coerce.number().optional(), // ignored: no spend cap any more
   maxPipelines: z.coerce.number().int().min(1).max(200).optional(),
   mode: z.enum(["creative", "directed", "both"]).optional(),
 }) as unknown as z.ZodType<RunRequest>;

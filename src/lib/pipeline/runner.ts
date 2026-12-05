@@ -7,7 +7,7 @@ import { getDb } from "@/lib/db/client";
 import { apiCalls, artifacts, runs as runsTable, stageNodes } from "@/lib/db/schema";
 import { CAPABILITY_MATRIX, type StageId } from "@/config/capabilities";
 import { MODELS, type Vendor } from "@/config/models";
-import { getAdapter, isVendorMock } from "@/lib/providers";
+import { getAdapter } from "@/lib/providers";
 import { setCallRecorder, SchemaError } from "@/lib/providers/base";
 import { CancelledError, RefusalError, type VideoImage } from "@/lib/providers/types";
 import { getSettings } from "@/lib/settings";
@@ -20,7 +20,7 @@ import { locationOfShot, locationsOf } from "./locations";
 import { goldenUpstream } from "./golden";
 import { assetUseFor, REPLACED_PROMPT, referenceNote, type AssetUse } from "./assets";
 import { getVersionContent } from "./prompts";
-import { getNode, getRun, monthlyRealSpend, nodeArtifacts, nodeSummary, rootNode, runNodes, staleSet, updateNode, updateRun } from "./repo";
+import { getNode, getRun, nodeArtifacts, nodeSummary, rootNode, runNodes, staleSet, updateNode, updateRun } from "./repo";
 import { STAGES } from "./stages";
 import { TERMINAL_BAD, TERMINAL_OK, type Brief, type NodeStatus, type StyleSettings, type UpstreamOutputs } from "./types";
 
@@ -90,14 +90,9 @@ export function startRun(runId: string): void {
   if (state.handles.has(runId)) return;
   const run = getRun(runId);
   if (!run) throw new Error(`Run ${runId} not found`);
-  const settings = getSettings();
   const config = parse<any>(run.config, {});
-  const nodes = runNodes(runId);
-  const real = nodes.some((n) => !isVendorMock(n.vendor as Vendor));
-  const guard = new BudgetGuard(
-    { runCapUsd: Number(config.runCapUsd) > 0 ? Number(config.runCapUsd) : Infinity, monthlySpentUsd: monthlyRealSpend(), monthlyBudgetUsd: settings.monthlyBudgetUsd, real },
-    run.spendUsd,
-  );
+  // no cap: the guard only keeps count of what the run has spent
+  const guard = new BudgetGuard(run.spendUsd);
   const handle: Handle = {
     controller: new AbortController(),
     limiters: new Map(),

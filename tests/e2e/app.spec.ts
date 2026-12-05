@@ -50,8 +50,7 @@ test("pipeline builder: Claude is N/A for image and video, then run a matrix", a
   await page.getByRole("button", { name: /Review plan for 2 pipelines/ }).click();
   await expect(page.getByTestId("plan-totals")).toContainText("Pipelines");
   await expect(page.getByTestId("plan-totals")).toContainText("Unique API calls");
-  await page.getByLabel(/Hard budget cap/).fill("50");
-  await expect(page.getByText(/above the cap/)).toHaveCount(0);
+  await expect(page.getByText(/No spend cap/)).toBeVisible();
   await page.getByRole("button", { name: "Confirm and run" }).click();
   await page.waitForURL(/\/runs\/.+/);
   await expect(page.getByTestId("pipeline-row")).toHaveCount(2);

@@ -94,6 +94,7 @@ export interface RunRequest {
   /** stage mode */
   stage?: StageId;
   vendors?: Vendor[];
+  /** ignored: runs have no spend cap any more */
   runCapUsd?: number;
   maxPipelines?: number;
   isDemo?: boolean;
@@ -105,8 +106,6 @@ export interface RunRequest {
 }
 
 export const DEFAULT_MAX_PIPELINES = 24;
-export const DEFAULT_RUN_CAP_USD = 5;
-
 export function briefHash(b: Brief): string {
   return sha([b.product, b.audience, b.tone, b.durationSec, b.aspectRatio, b.brandNotes]);
 }
@@ -184,12 +183,10 @@ export function planRun(req: RunRequest) {
     plan,
     cached,
     meta: {
-      runCapUsd: req.runCapUsd ?? DEFAULT_RUN_CAP_USD,
       maxPipelines,
       monthlyBudgetUsd: settings.monthlyBudgetUsd,
       monthlySpentUsd: monthlyRealSpend(),
       real,
-      willExceedCap: plan.totals.estCostUsd > (req.runCapUsd ?? DEFAULT_RUN_CAP_USD),
     },
   };
 }
@@ -214,7 +211,7 @@ export function createRun(req: RunRequest): { runId: string; plan: Plan } {
       briefId: brief.id,
       briefSnapshot: JSON.stringify(brief),
       styleSnapshot: JSON.stringify(style),
-      config: JSON.stringify({ stage: req.stage, golden: req.kind === "stage", mode: req.kind === "stage" ? "creative" : (req.modes?.length ? undefined : req.mode ?? "creative"), runCapUsd: meta.runCapUsd, maxPipelines: meta.maxPipelines, promptVersions: versions.prompts, styleVersion: versions.style }),
+      config: JSON.stringify({ stage: req.stage, golden: req.kind === "stage", mode: req.kind === "stage" ? "creative" : (req.modes?.length ? undefined : req.mode ?? "creative"), maxPipelines: meta.maxPipelines, promptVersions: versions.prompts, styleVersion: versions.style }),
       estimate: JSON.stringify(plan.totals),
       spendUsd: 0,
       isDemo: req.isDemo ? 1 : 0,
@@ -282,8 +279,8 @@ export function rerunWithCurrentPrompts(runId: string): { runId: string } {
   const uniq = run.kind === "stage" ? specs.map((s) => Object.values(s)[0] as Vendor) : undefined;
   const created = createRun(
     run.kind === "stage"
-      ? { kind: "stage", briefId: run.briefId, stage: cfg.stage, vendors: uniq, runCapUsd: cfg.runCapUsd, name: `${run.name} (re-run)` }
-      : { kind: "pipeline", briefId: run.briefId, specs, modes: pls.map((p) => (p.mode === "directed" ? "directed" : "creative")), runCapUsd: cfg.runCapUsd, maxPipelines: Math.max(cfg.maxPipelines ?? 24, specs.length), name: `${run.name} (re-run)` },
+      ? { kind: "stage", briefId: run.briefId, stage: cfg.stage, vendors: uniq, name: `${run.name} (re-run)` }
+      : { kind: "pipeline", briefId: run.briefId, specs, modes: pls.map((p) => (p.mode === "directed" ? "directed" : "creative")), maxPipelines: Math.max(cfg.maxPipelines ?? 24, specs.length), name: `${run.name} (re-run)` },
   );
   return { runId: created.runId };
 }
