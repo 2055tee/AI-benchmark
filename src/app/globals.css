@@ -1,0 +1,53 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background: radial-gradient(1200px 600px at 80% -10%, rgba(245, 165, 36, 0.07), transparent 60%), #0a0b0f;
+  color: #e8ebf3;
+  min-height: 100%;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2b3040 transparent;
+}
+
+::selection {
+  background: rgba(245, 165, 36, 0.35);
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-line bg-panel/90 shadow-[0_1px_0_rgba(255,255,255,0.03)_inset];
+  }
+  .label {
+    @apply mb-1 block text-xs font-medium uppercase tracking-wide text-muted;
+  }
+  .field {
+    @apply w-full rounded-lg border border-line bg-bg px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-50;
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-line bg-panel2 px-3.5 py-2 text-sm font-medium text-slate-100 transition hover:border-slate-500 hover:bg-[#1f2330] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-45;
+  }
+  .btn-primary {
+    @apply border-accent bg-accent text-black hover:border-amber-300 hover:bg-amber-400;
+  }
+  .btn-danger {
+    @apply border-red-900 bg-red-950/60 text-red-300 hover:border-red-700 hover:bg-red-900/60;
+  }
+  .btn-sm {
+    @apply px-2.5 py-1 text-xs;
+  }
+  .chip {
+    @apply inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium;
+  }
+  .skeleton {
+    @apply animate-pulse rounded-lg bg-panel2;
+  }
+}

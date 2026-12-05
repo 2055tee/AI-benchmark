@@ -1,0 +1,16 @@
+node_modules
+.next
+data/
+.env.local
+.env*.local
+*.tsbuildinfo
+next-env.d.ts
+playwright-report
+test-results
+screenshots
+data-e2e/
+.test-data/
+.test-data-*/
+.dev.log
+screenshots/
+.playwright-mcp/

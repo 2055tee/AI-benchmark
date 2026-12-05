@@ -1,0 +1,117 @@
+import { rngFrom } from "./mock";
+
+/**
+ * Mock answers for the Director pipeline's structured calls (schema names start with "director_").
+ * The runner passes what the answer must line up with in `meta.director`.
+ */
+export interface DirectorMockContext {
+  /** script */
+  product?: string;
+  durationSec?: number;
+  range?: { min: number; max: number };
+  uploads?: { characters: number; locations: number };
+  /** check / pick */
+  items?: string[];
+  attempt?: number;
+  /** breakdown */
+  shotIds?: string[];
+  /** sheet */
+  name?: string;
+  /** edit: the script's planned cut */
+  editIn?: number;
+  screenSec?: number;
+}
+
+const CUTS = ["cut_on_action", "insert", "match_cut", "whip_pan", "dissolve"] as const;
+
+export function directorMockObject(schemaName: string, ctx: DirectorMockContext, prompt: string): unknown {
+  const rng = rngFrom(`${schemaName}|${prompt}`);
+  switch (schemaName) {
+    case "director_script": {
+      const range = ctx.range ?? { min: 4, max: 8 };
+      const total = ctx.durationSec ?? 12;
+      // quick cuts: about 2 s on screen per shot, each cut from a clip of the shortest length
+      const n = Math.max(2, Math.min(8, Math.round(total / 2)));
+      const per = range.min;
+      const screen = Math.round((total / n) * 10) / 10;
+      const prod = (ctx.product ?? "the product").split(/\s+/).slice(0, 4).join(" ");
+      const nChars = Math.max(1, ctx.uploads?.characters ?? 1);
+      const nLocs = Math.max(1, ctx.uploads?.locations ?? 1);
+      const beats = ["hook", "build", "payoff", "close"] as const;
+      return {
+        title: `${prod}: Morning Ritual`,
+        logline: `One morning, ${prod} turns a rushed start into a calm one.`,
+        tagline: "Start it right",
+        grade: "warm",
+        story: { hook: "A blaring alarm, a hand slaps it off.", build: "She drags herself to the kitchen.", payoff: `${prod} wakes her up with a smile.`, close: `${prod} hero shot on the counter.` },
+        product: { name: prod, description: `${prod}, a matte green bottle with a gold cap and a cream label.`, packaging: "matte green glass bottle with a gold screw cap and a cream paper label", keyFeatures: ["matte green bottle", "gold cap", "cream label with dark serif logo"] },
+        characters: Array.from({ length: nChars }, (_, i) => ({
+          id: `c${i + 1}`,
+          name: ["Maya", "Leo", "Priya"][i] ?? `Person ${i + 1}`,
+          role: i === 0 ? "main" : "supporting",
+          appearance: "late 20s, warm brown skin, short curly black hair, slim build",
+          wardrobe: "oversized cream knit sweater, grey joggers",
+          keyFeatures: ["short curly black hair", "warm brown skin", "cream knit sweater", "small gold hoop earrings"],
+        })),
+        locations: Array.from({ length: nLocs }, (_, i) => ({ id: `l${i + 1}`, name: ["sunlit apartment kitchen", "small city balcony"][i] ?? `location ${i + 1}`, description: "white tiles, oak counter, plants on the windowsill", timeOfDay: "early morning, low warm sun", layout: "door on the left wall; a long oak counter along the back wall under the window; the fridge on the right; clear floor in front of the counter", lighting: "low warm sun through the back window, soft bounce from the white tiles" })),
+        props: [{ id: "p1", name: "ceramic mug", description: "matte white ceramic mug", hero: rng.next() > 0.5 }],
+        shots: Array.from({ length: n }, (_, i) => ({
+          id: `s${i + 1}`,
+          beat: beats[Math.min(beats.length - 1, Math.floor((i * beats.length) / n))],
+          durationSec: per,
+          screenSec: i === n - 1 ? Math.min(per, screen + 1) : screen,
+          editIn: i === n - 1 ? 0 : Math.min(1, per - screen),
+          actionSec: i === n - 1 ? Math.min(per, screen + 1) : screen,
+          locationId: `l${(i % nLocs) + 1}`,
+          characterIds: i === n - 1 ? [] : ["c1"],
+          propIds: i === 1 ? ["p1"] : [],
+          productVisible: i >= n - 2,
+          action: ["Maya reaches out and silences the alarm, then sits up.", "Maya pours from the bottle into the mug and takes a sip.", "Maya smiles as the sun hits her face.", "The bottle stands on the counter as light sweeps across it."][i % 4],
+          blocking: "Maya stands at the oak counter facing the window, the bottle on the counter at her right hand; camera at the fridge looking across her left shoulder",
+          performance: i === n - 1 ? "" : "Maya's eyes widen slightly, her brows lift, a slow closed-mouth smile spreads and her shoulders relax as she breathes out",
+          camera: { angle: ["high angle", "eye level", "low angle", "eye level"][i % 4], lens: ["35mm", "50mm", "85mm", "100mm macro"][i % 4], framing: ["medium shot", "medium close-up", "close-up", "tight product close-up"][i % 4], movement: ["static", "slow push-in", "pan right", "slow orbit left"][i % 4] },
+          lighting: "low warm morning sun from window left, soft bounce fill",
+          sound: ["alarm buzzing, sheets rustling", "liquid pouring, ceramic clink", "birds outside, soft exhale", "quiet room tone"][i % 4],
+          startState: `Frame ${i + 1} starts: Maya in the cream sweater, bottle in her right hand.`,
+          endState: `Frame ${i + 1} ends: Maya lowers the mug, looking out of the window.`,
+          cutToNext: i === n - 1 ? "none" : CUTS[i % CUTS.length],
+          cutNote: i === n - 1 ? "" : "the hand movement carries across the cut",
+        })),
+      };
+    }
+    case "director_sheet":
+      return {
+        sheet: `${ctx.name ?? "The character"} is a woman in her late twenties with warm brown skin, an oval face, dark brown almond eyes, full brows and short tight black curls cut close at the sides. Slim build, medium height. She wears an oversized cream cable-knit sweater, grey cotton joggers and small gold hoop earrings.`,
+        keyFeatures: ["late twenties", "warm brown skin", "short tight black curls", "oversized cream cable-knit sweater", "small gold hoop earrings"],
+      };
+    case "director_check": {
+      const items = ctx.items ?? ["looks right"];
+      // the first attempt fails about one time in four (or always with [[mockfail:check]]), so the regenerate path runs in mock mode
+      const forced = /\[\[mockfail:check\]\]/.test(prompt);
+      const fail = (ctx.attempt ?? 1) === 1 && (forced || rng.next() < 0.25);
+      const bad = fail ? rng.int(0, items.length - 1) : -1;
+      return {
+        items: items.map((item, i) => ({ item, ok: i !== bad, note: i === bad ? "does not match the plan" : "matches" })),
+        fix: fail ? `Fix: ${items[bad]}` : "",
+      };
+    }
+    case "director_sceneprompt":
+      return { videoPrompt: `One continuous take: ${(ctx.shotIds ?? ["s1"]).map((id, i) => `${i * 2}-${i * 2 + 2} s: beat ${id}, then cut to the next set-up`).join("; ")}. Same people and packaging throughout.` };
+    case "director_edit":
+      return { segments: [{ editIn: ctx.editIn ?? 0.5, screenSec: (ctx.screenSec ?? 2) * 1.2 }], reason: "starts on the motion and ends after the action lands" };
+    case "director_pick":
+      return { better: rng.next() < 0.5 ? "A" : "B", reason: "Gets more checklist items right." };
+    case "director_breakdown":
+      return {
+        shots: (ctx.shotIds ?? ["s1"]).map((shotId, i, all) => ({
+          shotId,
+          keyframePrompt: `First frame of ${shotId}: the woman from the reference in the sunlit kitchen from the reference, holding the product from the reference, medium shot, warm low morning light.`,
+          videoPrompt: `The woman from the first frame raises the bottle, pours into the mug and sips, then lowers it and looks to the window. Slow push-in. Ambient kitchen sounds.`,
+          continuityIn: i === 0 ? "" : "bottle in her right hand, facing frame left",
+          continuityOut: i === all.length - 1 ? "" : "her hand moves toward the mug as the shot ends",
+        })),
+      };
+    default:
+      throw new Error(`No director mock for ${schemaName}`);
+  }
+}
