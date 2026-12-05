@@ -2,7 +2,7 @@ import type { Vendor } from "@/config/models";
 import type { Brief } from "@/lib/pipeline/types";
 import type { DirectorScript, ScriptCharacter, ScriptShot } from "./schemas";
 import type { DirectorStyle } from "./types";
-import { MAX_SHOTS, adBudget } from "./script";
+import { MAX_SHOTS, adBudget, takeWindows } from "./script";
 
 /**
  * Prompt text of the Director pipeline. Every vendor gets the same text for the same inputs; the only
@@ -66,51 +66,69 @@ ${styleLine(style)}
 ${up.length ? `\nCLIENT PHOTOS (hard references, they override your own ideas):\n${up.join("\n")}\n` : ""}
 REALISM (non-negotiable unless the brief is explicitly surreal)
 - Everything happens the way it would in real life, in that real place: real behaviour, real objects, real physics, real layouts. Ask of every beat: "would a real person do exactly this here?" If not, change it.
-- Food and drink are always appetizing and hygienic, styled like a food photographer would: in their packaging, on a plate, napkin, board or tray, or in a hand. NEVER on bare ground, concrete, benches, floors, car bonnets or any dirty surface.
-- Sizes are true to life (a croissant fits in one hand; a phone fits in a pocket). Hero shots get bigger by framing closer, never by enlarging the object.
+- Food and drink are always appetizing and hygienic, styled like a food photographer would: in their packaging, on a plate, napkin, board or tray, or in a hand, and always on clean surfaces.
+- Sizes are true to life (a croissant fits in one hand; a phone fits in a pocket). Hero shots get bigger by framing closer; the object keeps its true size.
 - The product is used exactly the way it is really used. Object states carry over: an opened pack stays open, a bitten croissant stays bitten, a drink that was poured stays poured.
-- People behave believably for their age, culture and the setting: no cartoon acting, no mugging to camera, no impossible coincidences. Comedy comes from real, recognisable moments.
-- CASTING: people look like real, ordinary people from the audience: natural skin texture with pores, small imperfections and real hair; everyday faces and builds. Never polished model looks, airbrushed skin or perfectly symmetrical "AI faces".
-- Places have the real details of that kind of place (a convenience store has its shelves, fridges, counter and price tags; a street has kerbs, passers-by, signs) and nothing that would not be there.
+- People behave believably for their age, culture and the setting: grounded acting, eyes on each other and on the objects, plausible coincidences. Comedy comes from real, recognisable moments.
+- CASTING: people look like real, ordinary people from the audience: natural skin texture with pores, small imperfections and real hair; everyday, slightly asymmetrical faces and builds, as real people look when photographed without retouching.
+- Places have the real details of that kind of place (a convenience store has its shelves, fridges, counter and price tags; a street has kerbs, passers-by, signs) and only what would really be there.
 
 STORY
 - Give it a clear arc: hook (stops the scroll in the first seconds) -> build (the moment or problem) -> payoff (the product solves it or makes the moment) -> close (the product hero shot).
 - The same characters carry the story through every shot. Keep the cast small: 0 to 3 people.
 
+STORYBOARD FIDELITY
+- When the client gives a storyboard, first split it into numbered beats in "storyboardBeats" (ids b1, b2, ...; one beat is one event the client wrote, in the client's order, in the client's own words). Every beat appears on screen, in order, and each shot lists the beat ids it covers in "storyboardBeatIds". When the client gives no storyboard, "storyboardBeats" and every "storyboardBeatIds" are [].
+- Every storyboard beat stays in the ad. When the story does not fit the length, shorten the beats you added yourself and simplify actions, and say what you shortened in "logline". Merge only beats the client did not write.
+- A discovery beat (someone notices something) is shown by the look, then the object, in ONE camera move that follows the eyeline. The discovered object is visible in the shot before the discovery.
+
 PACING (you are the editor too)
 - Match the tempo to the tone and the product. Energetic, sporty briefs: quick cuts (often 1-2 s on screen), fast real-time action, dynamic camera (tracking, handheld, whip). Calm, premium or emotional briefs: longer holds (3-6 s) and slower moves. Mix lengths for rhythm: a run of quick cuts, then a held hero shot.
-- QUALITY OVER QUANTITY: one or two strong shots that play out fully beat three or four rushed ones. Viewers need time to take in each moment. If the story does not fit the length, DROP or MERGE beats; never speed a beat up.
-- REAL-TIME ACTIONS: for every shot set actionSec = how long its action really takes at natural speed in real life (people walking in and spotting something ~2 s; two people grabbing for the same item, a short tug-of-war and one winning ~4-5 s; tearing a croissant and the filling stretching ~2-3 s; a bite, chew and reaction ~3 s). screenSec is never shorter than actionSec.
+- QUALITY OVER QUANTITY: one or two strong shots that play out fully beat three or four rushed ones. Viewers need time to take in each moment. If the story does not fit the length, shorten the beats the client did not write and simplify actions; every beat plays at its natural speed.
+- REAL-TIME ACTIONS: for every shot set actionSec = how long its action really takes at natural speed in real life (people walking in and spotting something ~2 s; two people grabbing for the same item, a short tug-of-war and one winning ~4-5 s; tearing a croissant and the filling stretching ~2-3 s; a bite, chew and reaction ~3 s). screenSec is at least actionSec.
 - Give the story's core moment (the conflict, the payoff) the most screen time.
-- Every shot must PLAY: it ends only after its action has landed and the viewer has read it. Never end a shot in the middle of its own action, except a cut on action that the next shot completes. Quick flash cuts (under 1 s) are only for pure energy inserts with no story in them.
+- Every shot must PLAY: it ends only after its action has landed and the viewer has read it. Every shot ends after its own action has landed, except a cut on action that the next shot completes. Quick flash cuts (under 1 s) are only for pure energy inserts with no story in them.
 - Plan a little slack: video models are slower than your timestamps, and the editor will trim each clip after watching it.
-- SCENES: shots in the same place and continuous moment are filmed as ONE continuous take, and the video model performs your cuts inside it (so motion, light and sound flow). A change of place or a jump in time starts a new take: use a dissolve or a hard cut there. Keep one place continuous rather than hopping between places.
+- SCENES: beats in the same place and continuous moment are ONE shot with one continuous camera path (start framing, a move with its speed, end framing), and the video model films that shot as one take (so motion, light and sound flow). Split into shots only at a change of place or a jump in time, and use a dissolve or a hard cut there. Keep one place continuous rather than hopping between places.
 - Everything plays at real-time speed. Use slow motion only when you mean it, for one beat, and write "slow motion" in that shot's action.
 - Use 2 to ${MAX_SHOTS} shots. Every shot costs a full generated clip however short it is on screen, so do not add shots that do not earn their place.
 
 SHOTS
 - screenSec: how long the shot stays on screen in the edit (any length from 0.5 s; your call).
-- HARD LENGTH LIMIT: the screenSec of all shots add up to between ${adBudget(b).min} and ${adBudget(b).max} seconds. NEVER more than ${adBudget(b).max} s${b.endCard?.enabled ? ` (the brief is ${b.durationSec} s and a ${b.durationSec - adBudget(b).max} s logo end card is added after your shots)` : ""}; up to 2 s shorter is fine. Check the sum before you answer.
+- HARD LENGTH LIMIT: the screenSec of all shots add up to between ${adBudget(b).min} and ${adBudget(b).max} seconds, and the sum stays at or under ${adBudget(b).max} s${b.endCard?.enabled ? ` (the brief is ${b.durationSec} s and a ${b.durationSec - adBudget(b).max} s logo end card is added after your shots)` : ""}; up to 2 s shorter is fine. Check the sum before you answer.
 - durationSec: the clip the video model generates, a whole number of seconds from ${range.min} to ${range.max}, at least editIn + screenSec. Use the SHORTEST clip that fits: you pay for every generated second, so do not pad (editIn of about 0.5-1 s is enough lead-in).
 - editIn: the second in the generated clip where the part kept on screen starts. Time the action so the moment you want falls inside editIn .. editIn + screenSec (e.g. a 1 s shot of a foot strike: durationSec ${range.min}, the strike at 1.5 s, editIn 1.0, screenSec 1.0).
 - BE SUPER SPECIFIC, like a shot list for a real crew: nothing generic, nothing the crew would have to guess.
 - "action" is what happens during the generated clip, in time order with timestamps: who moves where (frame left/right, foreground/background), what each hand holds and does, where each person looks.
-- "performance" is the exact acting for every person in the shot, written as what the camera can SEE: eyes, eyebrows, mouth, breathing, posture, small gestures and their timing. Never just an emotion word. Bad: "Tan is sad". Good: "Tan's grin drops, his eyebrows pull together, he exhales through his nose, his shoulders sink and he stares at the empty hook for a beat, then gives a small disbelieving half-laugh". Keep it natural and readable, never exaggerated. "" only when no person is in shot.
+- "performance" is the gaze and the gestures of every person in the shot, written as what the camera can SEE: where the eyes go and for how long, what the hands do, posture, breathing and the timing of each. Good: "Tan's eyes stay on the empty hook for a beat, slide to Mint, his hand drops to his side, he exhales through his nose and gives a small half-laugh". The feeling comes from the person's acting task (see ACTING). Keep it natural and readable. "" only when no person is in shot.
 - Shoot emotional beats close enough to read the face (medium close-up or closer), and give them time to land.
 - Name concrete, real things: materials, colours, textures, the exact state of the product (sealed pack, lid open, croissant torn in half, one bite taken) in every shot.
 - lighting: source, direction, quality and colour temperature (e.g. "cool overhead fluorescent tubes, soft, 5000K, with warm daylight from the glass doors behind frame left").
-- camera: angle, lens, framing, and exactly ONE camera movement (e.g. "fast tracking right", "static", "whip pan left", "slow push-in"). Never combine moves.
+- camera: angle, lens as a field of view in degrees (one of 8, 12, 18, 29, 47, 63, 84, 107), framing, and one continuous camera path with no cuts: the start framing, the move with its speed in km/h, the end framing (e.g. "static", "handheld push-in at 3 km/h from medium shot to close-up", "tracking right at 6 km/h"). Every move follows an action or a gaze.
 - startState is what the frame looks like on the clip's first frame; endState is the last frame. Positions, hands, what each person holds, where they look.
 - Continuity: the next shot's startState continues this shot's endState (same wardrobe, same props in the same hands, same side of frame, same light), unless the cut is a dissolve to a new time or place.
-- sound: ambient sound and sound effects only. No dialogue, no voice-over, no music.
-- No on-screen text, captions or logos except the product's own label.
+- sound: ambient sound and sound effects only; the ad plays without dialogue, voice-over or music.
+- On-screen text is limited to the product's own label.
 
 SET, BLOCKING AND CONTINUITY (plan the shoot like a real production, before any shot)
 - For every location write a floor plan (layout) that never changes: where the entrance is, where every set piece the story uses stands (which wall, how far in, its exact form and size: e.g. "a tall white five-tier bakery rack against the right wall, 3 m inside the door; the last Bow pack sits alone on the third tier at chest height"), the counter, fridges, windows, and the clear floor space where the action happens. Name each set piece once and keep calling it the same thing.
 - For every location write its lighting once (sources, direction, colour); every shot in that place keeps it.
 - blocking (every shot): where each person and the product are IN THE FLOOR PLAN (e.g. "Ploy and Nat stand side by side in front of the bakery rack, facing it, Ploy on the door side"), and where the camera stands and faces (e.g. "camera behind the rack's third tier, looking out at their faces through the gap"). Consecutive shots in one place must agree: people do not jump to another spot between cuts unless the action moves them there.
-- A set piece never turns into something else: a shelf stays that shelf, it never becomes a table or a counter.
+- A set piece stays what it is: a shelf stays that shelf in every shot.
 - Continuity notes: in startState and endState write the exact state and position of the product and every prop (sealed or open, in whose hand, on which tier) so the next shot picks it up exactly.
+- inFrame (every shot): the set pieces visible in that shot, named exactly as in the location's layout, with the product's exact tier or position (e.g. "the tall white bakery rack's third tier at chest height, the last pack alone on it"). A close-up shows the same set piece from nearer.
+- productLook (every shot where the product is visible; "" otherwise): the product's keyFeatures and packaging copied in full, in positive words, as seen in that shot (state of the pack, what is in whose hand).
+- cutBridge (every shot except the last, "" for the last): the set piece, product state and hand and body positions that are identical on both sides of the cut into the next shot.
+
+ACTING
+- actingTask (one entry for every person in frame; [] when nobody is): characterId, direction, motive, goal, obstacle, tactic. direction is the one unspoken direction the whole scene plays towards (shared by everyone in it, and separate from the ad's purpose); motive is why this person pushes that direction; goal is their personal fight in the scene; obstacle is what presses against the direction; tactic is what they DO to the other person or the object, with the eye-work as the action ("checks both of her eyes for a spark of trust", "steals a look at the pack and snaps back before he turns"). Silent people and listeners get a task too.
+- Characters play the task, and the audience reads the feeling from the task. "performance" holds gaze and gestures only.
+
+FOLEY
+- foley (every shot with eating or handling of the product or a prop; [] otherwise): a list of { atSec, sound } where atSec is seconds from the start of that shot's action and sound is one specific sound, e.g. { "atSec": 2.1, "sound": "crisp snap of the chocolate shell, then flaky crackle" }. Every bite, tear, pour, unwrap, grab and set-down of the product gets an entry.
+
+WRITING
+- Write every field as what is visible: what is in frame, what the camera does, what the hands and eyes do.
 
 FILM GRAMMAR (this is what makes cuts feel smooth)
 - Screen direction: someone moving left-to-right keeps moving left-to-right across cuts, unless we see them turn.
@@ -120,7 +138,7 @@ FILM GRAMMAR (this is what makes cuts feel smooth)
 
 COLOUR GRADE (grade): one grade for the whole ad, chosen from the product and tone: "warm" (food, home, cosy, nostalgic), "cool" (tech, clean, night, fresh), "punchy" (sport, energy, youth), "soft" (beauty, baby, gentle, premium calm), "neutral" (anything else).
 
-CUTS (cutToNext, the cut from this shot into the next; the last shot uses "none")
+CUTS (cutToNext, the cut from this shot into the next, at a change of place or time; the last shot uses "none")
 - cut_on_action: an action starts at the end of this shot and finishes at the start of the next (hides the join best).
 - match_cut: a similar shape or movement carries across the cut.
 - insert: the next shot is a close detail (often the product) inside the same moment.
@@ -135,11 +153,11 @@ IDS
 - props: hero is true only for a prop the story depends on (at most 2).
 
 PRODUCT AND PACKAGING
-- The product's packaging (box, tray, bag, bottle, wrapper...) is PART OF THE PRODUCT, never a prop. Describe it exactly in product.packaging: container type, material, colour, shape, label and brand name as they really are${uploads.product ? " in the client product photo" : ""}. Use "" only if the product has no packaging.
-- Use the real brand name exactly. Never invent or alter a brand name, and never turn a prop or story name into a brand ("the last croissant" is not a brand).
+- The product's packaging (box, tray, bag, bottle, wrapper...) is PART OF THE PRODUCT, not a prop. Describe it exactly in product.packaging: container type, material, colour, shape, label and brand name as they really are${uploads.product ? " in the client product photo" : ""}. Use "" only if the product has no packaging.
+- Use the real brand name exactly as given. A prop or story name stays a name ("the last croissant" is not a brand).
 - Every packaged unit in the ad (on the shelf, in a hand, in a crate, opened on a lap) is that same packaging. A prop may hold several units (a crate of the product), but the units in it are the product as described.
 
-Return JSON with: title, logline, tagline (short end line), grade, story {hook, build, payoff, close}, product {name, description, packaging, keyFeatures}, characters [{id, name, role, appearance, wardrobe, keyFeatures}], locations [{id, name, description, timeOfDay, layout, lighting}], props [{id, name, description, hero}], shots [{id, beat ("hook" | "build" | "payoff" | "close"), durationSec, screenSec, editIn, actionSec, locationId, characterIds, propIds, productVisible, action, performance, blocking, camera {angle, lens, framing, movement}, lighting, sound, startState, endState, cutToNext, cutNote}].`;
+Return JSON with: title, logline, tagline (short end line), grade, story {hook, build, payoff, close}, storyboardBeats [{id, text}], product {name, description, packaging, keyFeatures}, characters [{id, name, role, appearance, wardrobe, keyFeatures}], locations [{id, name, description, timeOfDay, layout, lighting}], props [{id, name, description, hero}], shots [{id, beat ("hook" | "build" | "payoff" | "close"), durationSec, screenSec, editIn, actionSec, locationId, characterIds, propIds, productVisible, action, performance, blocking, camera {angle, lens, framing, movement}, lighting, sound, startState, endState, cutToNext, cutNote, storyboardBeatIds, inFrame, productLook, cutBridge, actingTask [{characterId, direction, motive, goal, obstacle, tactic}], foley [{atSec, sound}]}].`;
 }
 
 // ------------------------------------------------------------------ step 2: reference images
@@ -225,16 +243,16 @@ Return JSON: better ("A" or "B") and reason (one sentence).`;
 
 const VIDEO_TIPS: Partial<Record<Vendor, string>> = {
   bytedance:
-    "Seedance refuses any input image that shows a realistic person, so it may get the keyframe, only product/prop images, or no image at all. The videoPrompt must therefore describe every visible person in a short identity phrase (age, hair, skin, wardrobe) every time, and describe the place. Write the motion in time order with ONE camera movement.",
+    "Seedance refuses any input image that shows a realistic person and receives only the keyframe, so the text carries the people, the product and the set: code adds those blocks (identity, floor plan, light) around your text, so write the motion in time order along one continuous camera path, no cuts inside a take.",
   gemini:
-    "Gemini Omni starts the clip from the keyframe and also sees the reference images. Keep the videoPrompt focused on motion in time order, ONE camera movement, and ambient sound; do not re-describe what the keyframe already shows in detail.",
+    "Gemini Omni starts the clip from the keyframe and also sees the reference images. Keep the text on motion in time order along one continuous camera path, no cuts inside a take, plus ambient sound; the keyframe already shows what the shot looks like.",
 };
 
 export function breakdownPrompt(s: DirectorScript, sheets: Record<string, string>, videoVendor: Vendor, videoModel: string, style: DirectorStyle): string {
   const cast = s.characters.map((c) => `- ${c.id} ${c.name}: ${sheets[c.id] ?? `${c.appearance}; wardrobe: ${c.wardrobe}`}`).join("\n") || "- (no people)";
   return `Break the director's script below into per-shot prompts for the image and video models. The ad must feel like one continuous film.
 
-VIDEO MODEL: ${videoModel}. ${VIDEO_TIPS[videoVendor] ?? "Keep the videoPrompt short and focused on motion in time order with ONE camera movement."}
+VIDEO MODEL: ${videoModel}. ${VIDEO_TIPS[videoVendor] ?? "Keep the videoPrompt short and focused on motion in time order along one continuous camera path, no cuts inside a take."}
 ${styleLine(style)}
 
 CHARACTER SHEETS
@@ -245,7 +263,7 @@ ${JSON.stringify({ story: s.story, product: s.product, characters: s.characters.
 
 For every shot, in order, write:
 - keyframePrompt: the shot's FIRST frame as one still image (its startState): who is where and what they hold, the location, the framing, angle and lens, the light. 60-120 words. Reference images of the location, the people, the product and hero props are attached to the image model, so say "the woman from the reference", "the product from the reference" rather than inventing new looks.
-- videoPrompt: what happens during the generated clip (durationSec), starting from the keyframe: the action in time order with its pace (fast, explosive, snappy... or calm), the shot's performance (the exact, natural acting), ending on the endState, exactly ONE camera movement, and the ambient sound. Only the part from editIn for screenSec seconds is shown, so make sure the key moment happens there. Real-time speed unless the script says slow motion. 40-90 words. No dialogue, no voice-over, no music, no on-screen text.
+- videoPrompt: what happens during the generated clip (durationSec), starting from the keyframe: the action in time order with its pace (fast, explosive, snappy... or calm), the shot's gaze and gestures (the exact, natural acting), ending on the endState, one continuous camera path with no cuts, and the ambient sound. Only the part from editIn for screenSec seconds is shown, so make sure the key moment happens there. Real-time speed unless the script says slow motion. 40-90 words. No dialogue, no voice-over, no music, no on-screen text.
 - continuityIn: what must match the previous shot's last frame ("" for the first shot).
 - continuityOut: what the next shot must pick up ("" for the last shot).
 Return JSON: shots [{shotId, keyframePrompt, videoPrompt, continuityIn, continuityOut}], one per script shot, same ids and order.`;
@@ -291,30 +309,43 @@ Return JSON: segments [{editIn (seconds from the clip start), screenSec (seconds
 
 // ------------------------------------------------------------------ scene mode: one continuous take
 
-export function scenePrompt(sc: { id: string; durationSec: number }, shots: ScriptShot[], s: DirectorScript, sheets: Record<string, string>, videoVendor: Vendor, videoModel: string, style: DirectorStyle): string {
-  const cast = [...new Set(shots.flatMap((x) => x.characterIds))]
-    .map((id) => {
-      const c = s.characters.find((x) => x.id === id);
-      return c ? `- ${c.name}: ${sheets[id] ?? `${c.appearance}; wardrobe: ${c.wardrobe}`}` : "";
-    })
-    .filter(Boolean)
-    .join("\n");
+/**
+ * The LLM's only job for a take: the timed beats. Code adds the fixed blocks (set, people, product, light, sound,
+ * acting tasks, foley) around them, word for word from the script (assemble.ts), so none of that is repeated here.
+ */
+export function scenePrompt(sc: { id: string; durationSec: number }, shots: ScriptShot[], s: DirectorScript, videoVendor: Vendor, videoModel: string, style: DirectorStyle): string {
   const loc = s.locations.find((l) => l.id === shots[0].locationId);
-  return `Write ONE prompt for the video model to film scene ${sc.id} as a single continuous take of ${sc.durationSec} seconds. The take starts from the first frame image (the keyframe of ${shots[0].id}).
+  const win = takeWindows(shots);
+  const beatIds = new Set(shots.flatMap((x) => x.storyboardBeatIds ?? []));
+  const beats = (s.storyboardBeats ?? []).filter((b) => beatIds.has(b.id));
+  const people = [...new Set(shots.flatMap((x) => x.characterIds))].map((id) => s.characters.find((c) => c.id === id)).filter(Boolean).map((c) => `${c!.name} (${c!.role})`);
+  return `Write ONLY the timed beats of ONE continuous take of ${sc.durationSec} seconds for the video model ${videoModel}. The fixed blocks (set, people, product, light, sound) are added around your beats by code, so do not repeat them, but DO name every set piece by the exact name used in the FLOOR PLAN.
 
 VIDEO MODEL: ${videoModel}. ${VIDEO_TIPS[videoVendor] ?? ""}
 ${styleLine(style)}
 
-PLACE: ${loc ? `${loc.name}: ${loc.description}, ${loc.timeOfDay}${loc.layout ? `\nFLOOR PLAN (fixed, every cut is filmed in this same set): ${loc.layout}` : ""}${loc.lighting ? `\nLIGHTING (fixed): ${loc.lighting}` : ""}` : shots[0].locationId}
-PEOPLE
-${cast || "- (no people)"}
-PRODUCT: ${s.product.name}. ${s.product.description}${s.product.packaging ? `\nPACKAGING (exact, every unit, every frame): ${s.product.packaging}` : ""}
+FLOOR PLAN (fixed, every framing of this take is filmed in this same set): ${loc?.layout || loc?.name || shots[0].locationId}
+PEOPLE: ${people.join(", ") || "(no people)"}
 
-THE SHOTS OF THIS SCENE, IN ORDER
-${shots.map((x, i) => `${i + 1}. ${x.id}, ${x.actionSec ?? x.screenSec ?? x.durationSec} s at natural speed (${x.screenSec ?? x.durationSec} s on screen): ${x.action} Camera: ${x.camera.framing}, ${x.camera.angle}, ${x.camera.movement}. ${x.blocking ? ` Blocking: ${x.blocking}.` : ""}${x.performance ? ` Acting: ${x.performance}` : ""} Ends on: ${x.endState}`).join("\n")}
+THE SHOTS OF THIS SCENE, IN ORDER (each has its window on the take's clock)
+${shots
+  .map(
+    (x, i) =>
+      `${i + 1}. ${x.id}, take time ${win[i].start}-${win[i].end} s (${x.actionSec ?? x.screenSec ?? x.durationSec} s at natural speed)${x.storyboardBeatIds?.length ? `, covers storyboard beat ${x.storyboardBeatIds.join(", ")}` : ""}: ${x.action} Camera: ${x.camera.framing}, ${x.camera.angle}, ${x.camera.lens}, ${x.camera.movement}.${x.inFrame ? ` In frame: ${x.inFrame}.` : ""}${x.productLook ? ` Product: ${x.productLook}` : ""}${x.blocking ? ` Blocking: ${x.blocking}.` : ""}${x.performance ? ` Gaze and gestures: ${x.performance}` : ""} Ends on: ${x.endState}${x.cutBridge ? ` Identical into the next framing: ${x.cutBridge}` : ""}`,
+  )
+  .join("\n")}
 
-Write the take as beats in time order with approximate times ("0-2 s: ...; then cut to a close-up of ...; 3-5 s: ..."). Start the first beat within the first 0.5 s and give every beat exactly its natural duration from the list, so all beats fit in the first ${shots.reduce((a, x) => a + (x.screenSec ?? x.durationSec), 0).toFixed(1)} s of the take; do not stretch beats to fill the take. Use "cut to" for each new camera set-up so the model makes the cuts inside the take; the storyboard images show each set-up, and every set-up is in the SAME set (same floor plan, same set pieces in the same places, same light). Keep every piece of acting exactly as written, natural and not exaggerated. Nothing unrealistic: food never touches bare ground, concrete or dirty surfaces, objects keep their real size. The same people, outfits and product packaging appear throughout, exactly as in the references. Real-time speed unless a beat says slow motion. Ambient sound and sound effects only: no dialogue, no voice-over, no music, no on-screen text. 80-180 words.
-Return JSON: videoPrompt.`;
+STORYBOARD BEATS TO COVER, IN ORDER: ${beats.length ? beats.map((b) => `${b.id}: ${b.text}`).join(" | ") : "(none given)"}
+
+Rules
+1. One continuous take. Each change of framing is a camera move that flows from the previous framing: pan, tilt, push-in or rack focus, with the speed stated (e.g. "pushes in over 3 s").
+2. The set stays the same. In every beat, name the set piece in frame (inFrame) and where the product sits on it.
+3. When a person notices something, write their eyeline first, then let the camera follow their gaze to the object in the same move, ending with the person still in frame.
+4. Performance is written as what the person is doing to the other person or the object, with the eye-work as the action. Gaze and gestures only; the feeling comes from the task.
+5. Every beat ends with one line: what the frame holds (who is where, what is in whose hands).
+6. Cover every storyboard beat above, in order, each as its own beat. Start each line with its number and shot, e.g. "Beat 1 (s1), 0-2 s: ...", use the take times given for each shot, and let the last beat hold until the take ends.
+7. Everything positive: describe what is seen. Speeds in km/h, FOV in degrees.
+Return JSON: beats.`;
 }
 
 export function videoCheckPrompt(what: string, items: string[], times: number[], refs: string[]): string {
@@ -336,8 +367,8 @@ export function revisePrompt(original: string, draft: unknown, issues: string[])
 YOUR DRAFT (JSON)
 ${JSON.stringify(draft)}
 
-THE DRAFT BREAKS THE TIMING RULES:
+THE DRAFT BREAKS THESE RULES:
 ${issues.map((x) => `- ${x}`).join("\n")}
 
-Rewrite the whole script so it follows every rule above. Fix the timing by dropping or merging beats and simplifying actions, never by rushing them: fewer shots, each fully played. Keep the story's core moment, the cast, the product and everything that already works. Return the complete script JSON in the same format.`;
+Rewrite the whole script so it follows every rule above. Fix the timing by shortening or simplifying the beats the client did not write, so every shot is fully played at natural speed. Add every missing storyboard beat as its own beat and list its id in storyboardBeatIds. Keep the story's core moment, the cast, the product and everything that already works. Return the complete script JSON in the same format.`;
 }

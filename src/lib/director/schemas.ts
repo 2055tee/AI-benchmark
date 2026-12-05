@@ -13,6 +13,26 @@ export const BEATS = ["hook", "build", "payoff", "close"] as const;
 export const GRADES = ["neutral", "warm", "cool", "punchy", "soft"] as const;
 export type Grade = (typeof GRADES)[number];
 
+// ------------------------------------------------------------------ lens as a field of view
+
+/** The field-of-view steps (degrees) the director may use: the anchor table of the Higgsfield camera skill. */
+export const FOVS = [8, 12, 18, 29, 47, 63, 84, 107] as const;
+export const FOV_LABELS = FOVS.map((n) => `${n}° FOV`) as unknown as readonly [string, ...string[]];
+const DEFAULT_FOV = "47° FOV";
+
+/**
+ * Any lens text -> the nearest FOV step. Old scripts say "35mm" or "100mm macro": a focal length is converted
+ * to its diagonal field of view on a full-frame sensor (24 mm = 84°, 50 mm = 47°, 85 mm = 29°). Unknown text gets 47°.
+ */
+export function snapFov(raw: unknown): string {
+  const text = String(raw ?? "").toLowerCase();
+  const num = parseFloat(text.replace(",", "."));
+  if (!Number.isFinite(num) || num <= 0) return DEFAULT_FOV;
+  const deg = /mm/.test(text) ? (2 * Math.atan(43.27 / (2 * num)) * 180) / Math.PI : num;
+  const best = FOVS.reduce((a, b) => (Math.abs(b - deg) < Math.abs(a - deg) ? b : a));
+  return `${best}° FOV`;
+}
+
 // ------------------------------------------------------------------ step 1: director's script
 
 export const directorScriptSchema = z.object({
@@ -21,6 +41,8 @@ export const directorScriptSchema = z.object({
   tagline: s(),
   grade: z.enum(GRADES),
   story: z.object({ hook: s(), build: s(), payoff: s(), close: s() }),
+  /** the client's storyboard split into numbered beats before planning ([] when the client gave none); scripts made before this field have none */
+  storyboardBeats: z.array(z.object({ id: s(), text: s() })).default([]),
   /** packaging: the real container (box, tray, bag...) with label and brand; "" when there is none. Part of the product, never a prop. */
   product: z.object({ name: s(), description: s(), packaging: z.string(), keyFeatures: z.array(s()) }),
   characters: z.array(
@@ -58,13 +80,27 @@ export const directorScriptSchema = z.object({
         performance: z.string(),
         /** where every person and the product are IN THE FLOOR PLAN, and where the camera stands and faces */
         blocking: s(),
-        camera: z.object({ angle: s(), lens: s(), framing: s(), movement: s() }),
+        /** lens is a field of view in degrees (8 to 107); older scripts said "35mm" and are snapped */
+        camera: z.object({ angle: s(), lens: z.preprocess(snapFov, z.enum(FOV_LABELS)), framing: s(), movement: s() }),
         lighting: s(),
         sound: s(),
         startState: s(),
         endState: s(),
         cutToNext: z.enum(CUTS),
         cutNote: z.string(),
+        // ---- added 2026-12-05: every field has a default so scripts stored before it still parse
+        /** which storyboard beats (ids in storyboardBeats) this shot covers */
+        storyboardBeatIds: z.array(z.string()).default([]),
+        /** the set pieces visible in this shot, named as in the location's layout, with the product's exact position */
+        inFrame: z.string().default(""),
+        /** the exact look of the product in this shot, in positive words */
+        productLook: z.string().default(""),
+        /** what is identical on both sides of the cut into the next shot ("" for the last shot) */
+        cutBridge: z.string().default(""),
+        /** one acting task per person in frame (direction, motive, goal, obstacle, tactic) */
+        actingTask: z.array(z.object({ characterId: s(), direction: s(), motive: s(), goal: s(), obstacle: s(), tactic: s() })).default([]),
+        /** timed sounds of handling and eating: atSec is seconds from the start of THIS shot's action */
+        foley: z.array(z.object({ atSec: z.number(), sound: s() })).default([]),
       }),
     )
     .min(1),
@@ -132,4 +168,5 @@ export interface EditDecision {
 
 // ------------------------------------------------------------------ scene mode: one take per scene
 
-export const scenePromptSchema = z.object({ videoPrompt: s() });
+/** The LLM writes only the timed beats of a take; code adds the fixed blocks around them (assemble.ts). */
+export const scenePromptSchema = z.object({ beats: s() });

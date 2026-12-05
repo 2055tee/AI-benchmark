@@ -7,6 +7,8 @@ import { rngFrom } from "./mock";
 export interface DirectorMockContext {
   /** script */
   product?: string;
+  /** the client's storyboard text (split into beats by the mock the way the director would) */
+  storyboard?: string;
   durationSec?: number;
   range?: { min: number; max: number };
   uploads?: { characters: number; locations: number };
@@ -38,12 +40,17 @@ export function directorMockObject(schemaName: string, ctx: DirectorMockContext,
       const nChars = Math.max(1, ctx.uploads?.characters ?? 1);
       const nLocs = Math.max(1, ctx.uploads?.locations ?? 1);
       const beats = ["hook", "build", "payoff", "close"] as const;
+      // the client's storyboard split into beats (one per sentence or line), spread over the shots so every beat is covered
+      const sb = (ctx.storyboard ?? "").split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
+      const storyboardBeats = sb.map((text, j) => ({ id: `b${j + 1}`, text }));
+      const beatsOf = (i: number) => storyboardBeats.filter((_, j) => Math.min(n - 1, Math.floor((j * n) / storyboardBeats.length)) === i).map((b) => b.id);
       return {
         title: `${prod}: Morning Ritual`,
         logline: `One morning, ${prod} turns a rushed start into a calm one.`,
         tagline: "Start it right",
         grade: "warm",
         story: { hook: "A blaring alarm, a hand slaps it off.", build: "She drags herself to the kitchen.", payoff: `${prod} wakes her up with a smile.`, close: `${prod} hero shot on the counter.` },
+        storyboardBeats,
         product: { name: prod, description: `${prod}, a matte green bottle with a gold cap and a cream label.`, packaging: "matte green glass bottle with a gold screw cap and a cream paper label", keyFeatures: ["matte green bottle", "gold cap", "cream label with dark serif logo"] },
         characters: Array.from({ length: nChars }, (_, i) => ({
           id: `c${i + 1}`,
@@ -69,13 +76,19 @@ export function directorMockObject(schemaName: string, ctx: DirectorMockContext,
           action: ["Maya reaches out and silences the alarm, then sits up.", "Maya pours from the bottle into the mug and takes a sip.", "Maya smiles as the sun hits her face.", "The bottle stands on the counter as light sweeps across it."][i % 4],
           blocking: "Maya stands at the oak counter facing the window, the bottle on the counter at her right hand; camera at the fridge looking across her left shoulder",
           performance: i === n - 1 ? "" : "Maya's eyes widen slightly, her brows lift, a slow closed-mouth smile spreads and her shoulders relax as she breathes out",
-          camera: { angle: ["high angle", "eye level", "low angle", "eye level"][i % 4], lens: ["35mm", "50mm", "85mm", "100mm macro"][i % 4], framing: ["medium shot", "medium close-up", "close-up", "tight product close-up"][i % 4], movement: ["static", "slow push-in", "pan right", "slow orbit left"][i % 4] },
+          camera: { angle: ["high angle", "eye level", "low angle", "eye level"][i % 4], lens: ["63° FOV", "47° FOV", "29° FOV", "12° FOV"][i % 4], framing: ["medium shot", "medium close-up", "close-up", "tight product close-up"][i % 4], movement: ["static", "slow push-in", "pan right", "slow orbit left"][i % 4] },
           lighting: "low warm morning sun from window left, soft bounce fill",
           sound: ["alarm buzzing, sheets rustling", "liquid pouring, ceramic clink", "birds outside, soft exhale", "quiet room tone"][i % 4],
           startState: `Frame ${i + 1} starts: Maya in the cream sweater, bottle in her right hand.`,
           endState: `Frame ${i + 1} ends: Maya lowers the mug, looking out of the window.`,
           cutToNext: i === n - 1 ? "none" : CUTS[i % CUTS.length],
           cutNote: i === n - 1 ? "" : "the hand movement carries across the cut",
+          storyboardBeatIds: beatsOf(i),
+          inFrame: "the long oak counter under the window, the bottle standing on it at her right hand",
+          productLook: i >= n - 2 ? "matte green glass bottle with a gold screw cap and a cream paper label, upright on the counter" : "",
+          cutBridge: i === n - 1 ? "" : "same oak counter, bottle at her right hand, her cream sweater, low warm sun from the window",
+          actingTask: i === n - 1 ? [] : [{ characterId: "c1", direction: "start the day without a fuss", motive: "she wants a calm morning", goal: "get the bottle open before the light changes", obstacle: "she is still half asleep", tactic: "checks the label, then the cap, and steadies the bottle with both hands" }],
+          foley: i === 1 ? [{ atSec: 1.2, sound: "liquid pours into the ceramic mug, then a soft clink" }] : [],
         })),
       };
     }
@@ -96,7 +109,7 @@ export function directorMockObject(schemaName: string, ctx: DirectorMockContext,
       };
     }
     case "director_sceneprompt":
-      return { videoPrompt: `One continuous take: ${(ctx.shotIds ?? ["s1"]).map((id, i) => `${i * 2}-${i * 2 + 2} s: beat ${id}, then cut to the next set-up`).join("; ")}. Same people and packaging throughout.` };
+      return { beats: (ctx.shotIds ?? ["s1"]).map((id, i) => `Beat ${i + 1} (${id}), ${i * 2}-${i * 2 + 2} s: the camera flows on from the previous framing; the person works the task at the counter. Frame holds: the bottle on the counter at her right hand.`).join("\n") };
     case "director_edit":
       return { segments: [{ editIn: ctx.editIn ?? 0.5, screenSec: (ctx.screenSec ?? 2) * 1.2 }], reason: "starts on the motion and ends after the action lands" };
     case "director_pick":

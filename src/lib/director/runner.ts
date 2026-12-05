@@ -49,7 +49,9 @@ import {
   fitLengths,
   enforceTiming,
   timingIssues,
+  coverageIssues,
 } from "./script";
+import { assemblePrompt } from "./assemble";
 import { clipFrames, stitchWithCuts } from "./stitch";
 import type { DirectorConfig, DirectorPhase, RefKind } from "./types";
 
@@ -319,7 +321,7 @@ async function doScript(ctx: Ctx): Promise<DirectorScript> {
   // runs made before the timing review stored the final script under "script" directly
   const done = stepOutput<DirectorScript>(ctx.runId, "script");
   if (done) return done.output;
-  const mockCtx = { product: ctx.brief.product, durationSec: ctx.brief.durationSec, range: ctx.cfg.shotSec, uploads: { characters: up.characters.length, locations: up.locations.length } };
+  const mockCtx = { product: ctx.brief.product, storyboard: ctx.brief.direction?.storyboard ?? "", durationSec: ctx.brief.durationSec, range: ctx.cfg.shotSec, uploads: { characters: up.characters.length, locations: up.locations.length } };
   const budget = adBudget(ctx.brief);
   const draft = await step(ctx, { key: "script:draft", step: "script", vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt, estUsd: textEst(ctx, 5000, 9000) }, async (id) => {
     const res = await structured(ctx, id, "director_script", prompt, directorScriptSchema, images, mockCtx);
@@ -327,7 +329,10 @@ async function doScript(ctx: Ctx): Promise<DirectorScript> {
   });
   // step 1b: real-time timing. One revision by the director if its draft rushes beats or breaks the length
   let script = draft.output;
-  const issues = timingIssues(script, budget);
+  const storyboard = ctx.brief.direction?.storyboard ?? "";
+  // timing and storyboard coverage are both fixed by the one revision pass (no extra model call to find the issues)
+  const check = (sc: DirectorScript) => [...timingIssues(sc, budget), ...coverageIssues(sc, storyboard)];
+  const issues = check(script);
   if (issues.length) {
     const rp = P.revisePrompt(prompt, script, issues);
     const revised = await step(ctx, { key: "script:revise", step: "script", attempt: 2, vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt: rp, estUsd: textEst(ctx, 12000, 9000) }, async (id) => {
@@ -336,9 +341,9 @@ async function doScript(ctx: Ctx): Promise<DirectorScript> {
     }).catch(nonFatal);
     if (revised) script = revised.output;
   }
-  const remaining = timingIssues(script, budget);
+  const remaining = check(script);
   const final = enforceTiming(script, ctx.cfg.shotSec, budget);
-  const r = await step(ctx, { key: "script", step: "scriptfinal", item: null }, async () => ({ output: { ...final, timing: { draftIssues: issues, afterRevision: remaining, enforced: remaining.length > 0 } } }));
+  const r = await step(ctx, { key: "script", step: "scriptfinal", item: null }, async () => ({ output: { ...final, timing: { draftIssues: issues, afterRevision: remaining, enforced: timingIssues(script, budget).length > 0 } } }));
   return r.output;
 }
 
@@ -534,7 +539,8 @@ async function makeClip(ctx: Ctx, s: DirectorScript, refs: RefSet, shot: ScriptS
   const a = getAdapter(ctx.cfg.vendors.video);
   for (let k = 0; k < ladder.length; k++) {
     const inp = ladder[k];
-    const prompt = inp.needsIdentityText && identity ? `${basePrompt}\nPeople in this shot (draw them exactly like this):\n${identity}` : basePrompt;
+    // the assembled prompt of a Seedance take already has an ACTIVE REFERENCES block with each person's look
+    const prompt = inp.needsIdentityText && identity && !/^ACTIVE REFERENCES$/m.test(basePrompt) ? `${basePrompt}\nPeople in this shot (draw them exactly like this):\n${identity}` : basePrompt;
     try {
       const r = await step(ctx, { key: `${prefix}:${k + 1}`, step: "video", item: shot.id, attempt: k + 1, vendor: ctx.cfg.vendors.video, model: ctx.cfg.models.video, prompt, estUsd: a.estimateCost("video", { seconds: shot.durationSec }) }, async (id) => {
         const res = await a.generateVideo({ prompt, aspectRatio: ctx.brief.aspectRatio, durationSec: shot.durationSec, firstFrame: inp.firstFrame, references: inp.references, signal: ctx.signal, ctx: { runId: ctx.runId, nodeId: id } });
@@ -608,15 +614,16 @@ async function checkedClip(ctx: Ctx, s: DirectorScript, refs: RefSet, u: ScriptS
   return out;
 }
 
-/** The video prompt of one take (scene mode), written by the script model from the scene's shots. */
-async function scenePromptFor(ctx: Ctx, s: DirectorScript, refs: RefSet, sc: Scene): Promise<string> {
+/** The timed beats of one take (scene mode), written by the script model from the scene's shots. Code adds everything else. */
+async function scenePromptFor(ctx: Ctx, s: DirectorScript, sc: Scene): Promise<string> {
   const shots = sc.shotIds.map((id) => s.shots.find((x) => x.id === id)!).filter(Boolean);
-  const sheets = Object.fromEntries(Object.entries(refs.sheets).map(([id, x]) => [id, x.sheet]));
-  const prompt = P.scenePrompt(sc, shots, s, sheets, ctx.cfg.vendors.video, ctx.cfg.models.video, ctx.cfg.style);
+  const prompt = P.scenePrompt(sc, shots, s, ctx.cfg.vendors.video, ctx.cfg.models.video, ctx.cfg.style);
   const r = await step(ctx, { key: `sceneprompt:${sc.id}`, step: "breakdown", item: sc.id, vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt, estUsd: textEst(ctx, 3000, 800) }, (id) =>
     structured(ctx, id, "director_sceneprompt", prompt, scenePromptSchema, [], { shotIds: sc.shotIds }),
   );
-  return r.output.videoPrompt;
+  // runs made before the beats-only prompt stored { videoPrompt } under the same step key
+  const out = r.output as { beats?: string; videoPrompt?: string };
+  return out.beats ?? out.videoPrompt ?? "";
 }
 
 /** The keyframes of a scene's other set-ups, as storyboard references for its take (none for single shots). */
@@ -632,12 +639,23 @@ function storyboard(s: DirectorScript, u: ScriptShot, kf: (shotId: string) => Ch
     .slice(0, 4);
 }
 
-/** The prompt sent to the video model for one unit (shot or scene). */
+/**
+ * The prompt sent to the video model for one unit (shot or scene): the script model writes only the timed beats,
+ * and assemblePrompt() copies the plan's fixed facts around them word for word. The footer (sound, real-time
+ * speed, no dialogue) and the fix and note lines are added after.
+ */
 async function unitPrompt(ctx: Ctx, s: DirectorScript, bd: Breakdown, refs: RefSet, u: ScriptShot): Promise<string> {
-  if ((u as Scene).shotIds) return P.videoPrompt(await scenePromptFor(ctx, s, refs, u as Scene), u, "");
+  const sheets = refs.sheets;
+  const useCraftText = ctx.cfg.useCraftText !== false;
+  const vendor = ctx.cfg.vendors.video;
+  if ((u as Scene).shotIds) {
+    const shots = (u as Scene).shotIds.map((id) => s.shots.find((x) => x.id === id)!).filter(Boolean);
+    const beats = await scenePromptFor(ctx, s, u as Scene);
+    return P.videoPrompt(assemblePrompt(vendor, { script: s, shots, durationSec: u.durationSec, beats, sheets, useCraftText }), u, "");
+  }
   const i = s.shots.findIndex((x) => x.id === u.id);
   const plan = shotPlan(bd, u, i);
-  return P.videoPrompt(plan.videoPrompt, u, plan.continuityOut);
+  return P.videoPrompt(assemblePrompt(vendor, { script: s, shots: [u], durationSec: u.durationSec, beats: plan.videoPrompt, sheets, useCraftText }), u, plan.continuityOut);
 }
 
 async function doVideos(ctx: Ctx, s: DirectorScript, bd: Breakdown, refs: RefSet, keyframes: Record<string, Choice>) {

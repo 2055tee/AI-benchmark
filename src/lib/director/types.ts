@@ -27,6 +27,8 @@ export interface DirectorConfig {
   unit?: "shot" | "scene";
   /** longest take the video model makes in scene mode (seconds) */
   sceneMaxSec?: number;
+  /** add the short craft text (craft.ts) to every video prompt; undefined (older runs) means yes. Off = the same prompt without it, to compare. */
+  useCraftText?: boolean;
 }
 
 export interface EstimateLine {

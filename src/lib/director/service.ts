@@ -24,6 +24,8 @@ export interface DirectorRequest {
   name?: string;
   /** "scene" (default) or "shot" */
   unit?: "shot" | "scene";
+  /** add the craft text to every video prompt (default true); false makes the same prompt without it, to compare */
+  useCraftText?: boolean;
 }
 
 function validateVendors(v: DirectorVendors) {
@@ -43,7 +45,9 @@ export function directorConfig(req: DirectorRequest): DirectorConfig {
     shotSec: shotRange(vp.minClipSec, vp.maxClipSec),
     maxRegenerations: 1,
     unit: req.unit === "shot" ? "shot" : "scene",
-    sceneMaxSec: Math.min(15, vp.maxClipSec ?? 15),
+    // a whole same-place scene is one take, as long as the video model allows (Omni 15 s, Seedance 30 s)
+    sceneMaxSec: vp.maxClipSec ?? 15,
+    useCraftText: req.useCraftText !== false,
   };
 }
 
@@ -135,7 +139,7 @@ export function rerunWithVideo(sourceRunId: string, video: Vendor, runCapUsd?: n
   const srcCfg = JSON.parse(src.config) as DirectorConfig;
   const brief = JSON.parse(src.briefSnapshot) as Brief;
   if (!stepOutput(sourceRunId, "script")) throw new PlanError("That run has no script to reuse");
-  const cfg = directorConfig({ briefId: src.briefId, vendors: { ...srcCfg.vendors, video }, style: srcCfg.style, runCapUsd: runCapUsd ?? srcCfg.runCapUsd });
+  const cfg = directorConfig({ briefId: src.briefId, vendors: { ...srcCfg.vendors, video }, style: srcCfg.style, runCapUsd: runCapUsd ?? srcCfg.runCapUsd, useCraftText: srcCfg.useCraftText });
   // keep the source's shot lengths valid: the new video model must allow them
   cfg.shotSec = srcCfg.shotSec;
   cfg.unit = unit ?? cfg.unit;
@@ -280,7 +284,7 @@ export function directorSnapshot(runId: string) {
           shot,
           scene: (shot as Scene).shotIds ? { shotIds: (shot as Scene).shotIds } : null,
           plan: (shot as Scene).shotIds
-            ? { videoPrompt: stepView.find((x) => x.key === `sceneprompt:${shot.id}` && x.status === "success")?.output?.videoPrompt ?? "", keyframePrompt: breakdown?.shots.find((x) => x.shotId === firstShotId(shot))?.keyframePrompt ?? "", continuityIn: "", continuityOut: "" }
+            ? { videoPrompt: ((o) => o?.beats ?? o?.videoPrompt ?? "")(stepView.find((x) => x.key === `sceneprompt:${shot.id}` && x.status === "success")?.output), keyframePrompt: breakdown?.shots.find((x) => x.shotId === firstShotId(shot))?.keyframePrompt ?? "", continuityIn: "", continuityOut: "" }
             : (breakdown?.shots.find((x) => x.shotId === shot.id) ?? breakdown?.shots[i] ?? null),
           keyframe: checked(`keyframe:${firstShotId(shot)}`),
           rerolls,

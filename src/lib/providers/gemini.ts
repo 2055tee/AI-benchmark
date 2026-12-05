@@ -37,9 +37,13 @@ export function omniInput(req: VideoRequest): string | any[] {
   if (refs.length) {
     for (const [i, r] of refs.entries()) {
       const label = r.label ?? (refs.length > 1 ? `Person ${i + 1}` : "The main character");
-      lines.push(/^the product/i.test(label)
-        ? `The product must look exactly like <IMAGE_REF_${i}>: same shape, colours, materials and label.`
-        : `${label} must look exactly like <IMAGE_REF_${i}>: same face, hair, body and wardrobe.`);
+      lines.push(
+        /^the product/i.test(label)
+          ? `The product must look exactly like <IMAGE_REF_${i}>: same shape, colours, materials and label.`
+          : /^(the location|storyboard)/i.test(label)
+            ? `${label}: same place, layout and light as <IMAGE_REF_${i}>.`
+            : `${label} must look exactly like <IMAGE_REF_${i}>: same face, hair, body and wardrobe.`,
+      );
     }
   }
   if (req.firstFrame) lines.push("Use the first image as the starting frame.");

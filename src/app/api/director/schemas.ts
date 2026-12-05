@@ -8,5 +8,6 @@ export const directorRequestSchema = z.object({
   runCapUsd: z.number().positive().max(100).optional(),
   name: z.string().max(200).optional(),
   unit: z.enum(["shot", "scene"]).optional(),
+  useCraftText: z.boolean().optional(),
 });
 export const noteSchema = z.object({ shotId: z.string().min(1), timeSec: z.number().nonnegative().nullable().optional(), text: z.string().min(1).max(2000) });

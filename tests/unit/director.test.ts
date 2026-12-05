@@ -321,7 +321,7 @@ describe("Director pipeline: realism and specific direction", () => {
     const brief = listBriefs()[0];
     const text = P.scriptPrompt(brief, "realistic", { min: 4, max: 10 }, { product: 0, characters: 0, locations: 0 });
     expect(text).toContain("REALISM");
-    expect(text).toMatch(/NEVER on bare ground, concrete/);
+    expect(text).toMatch(/always on clean surfaces/);
     expect(text).toContain("BE SUPER SPECIFIC");
     expect(text).toMatch(/performance, blocking, camera/);
   });
@@ -345,7 +345,7 @@ describe("Director pipeline: fewer beats, fully played", () => {
     s.shots.forEach((sh) => Object.assign(sh, { screenSec: 1.2, actionSec: 4.5 }));
     const issues = timingIssues(s, { max: 12, min: 10 });
     expect(issues.some((x) => /takes 4.5 s at natural speed/.test(x))).toBe(true);
-    expect(issues.some((x) => /DROP or MERGE beats/.test(x))).toBe(true);
+    expect(issues.some((x) => /every storyboard beat stays/.test(x))).toBe(true);
     // last resort: natural times first, then the hard limit
     const fixed = enforceTiming(s, { min: 4, max: 10 }, { max: 12 });
     expect(fixed.shots.reduce((a, x) => a + x.screenSec, 0)).toBeLessThanOrEqual(12);
@@ -420,5 +420,195 @@ describe("Director pipeline: floor plan, blocking and storyboard", () => {
     const l = videoLadder(img("kf"), [img("person")], [img("product")], [img("storyboard s2")]);
     expect(l[0].references.map((r) => r.label)).toEqual(["storyboard s2", "person", "product"]);
     expect(l[0].label).toContain("storyboard");
+  });
+});
+
+// ------------------------------------------------------------------ fix/director-video-prompt: the plan reaches the video model
+
+import { assemblePrompt } from "@/lib/director/assemble";
+import { CRAFT_COMMON, CRAFT_OMNI } from "@/lib/director/craft";
+import { snapFov } from "@/lib/director/schemas";
+
+/** The croissant ad's storyboard, as the client wrote it, split into the four beats the director must keep. */
+const CROISSANT_BEATS = [
+  { id: "b1", text: "A boy and a girl run into a small 7-Eleven looking for bakery." },
+  { id: "b2", text: "They see only one chocolate croissant left and rush to steal it." },
+  { id: "b3", text: "Only the girl gets it, but an employee arrives with a freshly baked new batch." },
+  { id: "b4", text: "The boy goes toward the new batch and both enjoy the croissant in front of the store." },
+];
+const STORYBOARD = CROISSANT_BEATS.map((b) => b.text).join("\n");
+
+function sampleScript() {
+  const raw = directorScriptSchema.parse(directorMockObject("director_script", { durationSec: 12, range: { min: 4, max: 10 }, storyboard: STORYBOARD }, "croissant"));
+  return normalizeScript(raw, { min: 4, max: 10 });
+}
+
+describe("Director pipeline: the video prompt is assembled from the plan", () => {
+  it("copies the floor plan, product look, blocking, acting task and foley word for word, and has no \"cut to\"", () => {
+    const s = sampleScript();
+    const shots = s.shots.slice(0, 2);
+    shots[0].productLook = "glossy chocolate croissant in a clear tray, one corner of the foil lid peeled back";
+    shots[1].foley = [{ atSec: 2.1, sound: "crisp snap of the chocolate shell, then flaky crackle" }];
+    const loc = s.locations.find((l) => l.id === shots[0].locationId)!;
+    for (const vendor of ["gemini", "bytedance"] as const) {
+      const text = assemblePrompt(vendor, { script: s, shots, durationSec: 8, beats: "Beat 1 (s1), 0-2 s: the camera pushes in.", useCraftText: true });
+      expect(text).toContain(loc.layout);
+      expect(text).toContain(loc.lighting);
+      expect(text).toContain(shots[0].productLook);
+      expect(text).toContain(shots[0].blocking);
+      expect(text).toContain(shots[0].inFrame);
+      expect(text).toContain(shots[0].actingTask[0].tactic);
+      expect(text).toContain(shots[0].performance);
+      expect(text).toContain("crisp snap of the chocolate shell, then flaky crackle");
+      expect(text).toContain("Beat 1 (s1), 0-2 s: the camera pushes in.");
+      expect(text).not.toMatch(/cut to/i);
+    }
+  });
+
+  it("the same text in neighbouring shots becomes one entry over the joined time window, and different text stays apart", () => {
+    const s = sampleScript();
+    const shots = s.shots.slice(0, 3).map((x) => ({ ...x, screenSec: 2, inFrame: "the white bakery rack, third tier" }));
+    shots[2].inFrame = "the counter by the door";
+    const text = assemblePrompt("gemini", { script: s, shots, durationSec: 8, beats: "b" });
+    expect(text).toContain("- 0-4 s: the white bakery rack, third tier");
+    expect(text).toContain("- 4-6 s: the counter by the door");
+    expect(text.match(/white bakery rack, third tier/g)).toHaveLength(1);
+    // one person with the same task in all three shots has one task block over 0-6 s
+    for (const sh of shots) sh.actingTask = [{ characterId: "c1", direction: "d", motive: "m", goal: "g", obstacle: "o", tactic: "t" }];
+    expect(assemblePrompt("gemini", { script: s, shots, durationSec: 8, beats: "b" }).match(/ACTING TASK: /g)).toHaveLength(1);
+  });
+
+  it("Omni gets no first-frame or identity text (it sees the images); Seedance gets every block", () => {
+    const s = sampleScript();
+    const shots = s.shots.slice(0, 2);
+    const omni = assemblePrompt("gemini", { script: s, shots, durationSec: 8, beats: "b" });
+    const seed = assemblePrompt("bytedance", { script: s, shots, durationSec: 8, beats: "b", sheets: { c1: { sheet: "A woman in her late twenties with warm brown skin.", keyFeatures: ["short curly black hair"] } } });
+    expect(omni).not.toMatch(/^ACTIVE REFERENCES$/m);
+    expect(omni).not.toMatch(/^FIRST FRAME$/m);
+    expect(omni).toContain(CRAFT_OMNI);
+    expect(seed).toMatch(/^ACTIVE REFERENCES$/m);
+    expect(seed).toMatch(/^FIRST FRAME$/m);
+    expect(seed).toContain("short curly black hair");
+    expect(seed).toContain(shots[0].startState);
+    expect(seed).not.toContain(CRAFT_OMNI);
+  });
+
+  it("the craft text is added by default and left out with useCraftText off, and is at most 300 words", () => {
+    const s = sampleScript();
+    const shots = s.shots.slice(0, 1);
+    expect(CRAFT_COMMON.split(/\s+/).length).toBeLessThanOrEqual(300);
+    const on = assemblePrompt("bytedance", { script: s, shots, durationSec: 6, beats: "b" });
+    const off = assemblePrompt("bytedance", { script: s, shots, durationSec: 6, beats: "b", useCraftText: false });
+    expect(on).toContain(CRAFT_COMMON);
+    expect(off).not.toContain(CRAFT_COMMON);
+    expect(on.replace(CRAFT_COMMON, "").replace(/\n{3,}/g, "\n\n")).toBe(off);
+    expect(directorConfig({ briefId, vendors: { ...VENDORS } }).useCraftText).toBe(true);
+    expect(directorConfig({ briefId, vendors: { ...VENDORS }, useCraftText: false }).useCraftText).toBe(false);
+  });
+
+  it("an old script without the new fields still parses, normalises and assembles", () => {
+    const raw: any = JSON.parse(JSON.stringify(directorMockObject("director_script", { durationSec: 12, range: { min: 4, max: 10 } }, "old")));
+    delete raw.storyboardBeats;
+    for (const sh of raw.shots) {
+      for (const k of ["storyboardBeatIds", "inFrame", "productLook", "cutBridge", "actingTask", "foley"]) delete sh[k];
+      sh.camera.lens = "35mm";
+    }
+    const parsed = directorScriptSchema.parse(raw);
+    expect(parsed.storyboardBeats).toEqual([]);
+    expect(parsed.shots[0]).toMatchObject({ storyboardBeatIds: [], inFrame: "", productLook: "", cutBridge: "", actingTask: [], foley: [] });
+    expect(parsed.shots[0].camera.lens).toBe("63° FOV");
+    // a stored script is read from the database as plain JSON, with no defaults applied
+    const stored: any = JSON.parse(JSON.stringify(raw));
+    expect(() => assemblePrompt("gemini", { script: stored, shots: stored.shots.slice(0, 2), durationSec: 8, beats: "b" })).not.toThrow();
+    expect(() => assemblePrompt("bytedance", { script: stored, shots: stored.shots.slice(0, 2), durationSec: 8, beats: "b" })).not.toThrow();
+    expect(() => normalizeScript(stored, { min: 4, max: 10 })).not.toThrow();
+  });
+
+  it("normalizeScript snaps the lens to the field-of-view steps and drops unknown beat ids", () => {
+    expect(snapFov("35mm")).toBe("63° FOV");
+    expect(snapFov("50mm")).toBe("47° FOV");
+    expect(snapFov("85mm")).toBe("29° FOV");
+    expect(snapFov("24 mm")).toBe("84° FOV");
+    expect(snapFov("23°")).toBe("18° FOV");
+    expect(snapFov("gibberish")).toBe("47° FOV");
+    const s = sampleScript();
+    Object.assign(s.shots[0].camera, { lens: "100mm macro" });
+    Object.assign(s.shots[1].camera, { lens: "21°" });
+    s.shots[0].storyboardBeatIds = ["b1", "ghost", "b1"];
+    const n = normalizeScript(s, { min: 4, max: 10 });
+    expect(n.shots[0].camera.lens).toBe("29° FOV");
+    expect(n.shots[1].camera.lens).toBe("18° FOV");
+    expect(n.shots[0].storyboardBeatIds).toEqual(["b1"]);
+  });
+});
+
+describe("Director pipeline: storyboard coverage", () => {
+  it("flags a script that is missing a storyboard beat, an unknown beat id, and an unsplit storyboard", async () => {
+    const { coverageIssues } = await import("@/lib/director/script");
+    const s = sampleScript();
+    s.storyboardBeats = CROISSANT_BEATS;
+    s.shots.forEach((sh, i) => (sh.storyboardBeatIds = [CROISSANT_BEATS[Math.min(3, i)].id]));
+    expect(coverageIssues(s, STORYBOARD)).toEqual([]);
+    // the discovery beat is dropped
+    const missing = { ...s, shots: s.shots.map((sh) => ({ ...sh, storyboardBeatIds: sh.storyboardBeatIds.filter((id) => id !== "b3") })) };
+    const issues = coverageIssues(missing, STORYBOARD);
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatch(/beat b3 is not in any shot/);
+    expect(issues[0]).toContain("an employee arrives with a freshly baked new batch");
+    s.shots[0].storyboardBeatIds.push("b9");
+    expect(coverageIssues(s, STORYBOARD).join(" ")).toMatch(/beat id b9/);
+    expect(coverageIssues({ ...s, storyboardBeats: [] }, STORYBOARD).join(" ")).toMatch(/storyboardBeats is empty/);
+    expect(coverageIssues({ ...s, storyboardBeats: [] }, "")).toEqual(expect.not.arrayContaining([expect.stringMatching(/empty/)]));
+  });
+
+  it("the director prompt asks for the beats, the new fields and a continuous camera path", async () => {
+    const P = await import("@/lib/director/prompts");
+    const text = P.scriptPrompt(listBriefs()[0], "realistic", { min: 4, max: 10 }, { product: 0, characters: 0, locations: 0 });
+    expect(text).toContain("STORYBOARD FIDELITY");
+    expect(text).toContain("storyboardBeats");
+    expect(text).toMatch(/Merge only beats the client did not write/);
+    expect(text).toMatch(/one continuous camera path with no cuts/);
+    expect(text).toContain("foley");
+    expect(text).toMatch(/8, 12, 18, 29, 47, 63, 84, 107/);
+    expect(text).not.toMatch(/DROP or MERGE/);
+    expect(text).not.toMatch(/exactly ONE camera movement/);
+    const revise = P.revisePrompt("p", {}, ["Storyboard beat b3 is not in any shot"]);
+    expect(revise).toContain("Storyboard beat b3 is not in any shot");
+    expect(revise).toMatch(/missing storyboard beat/);
+  });
+
+  it("golden: the croissant storyboard (4 beats) survives a full mock run into the script and the clip prompts", async () => {
+    const b = createBrief({
+      name: "Croissant golden",
+      product: "Chocolate Croissant",
+      audience: "teens",
+      tone: "sweet",
+      durationSec: 12,
+      aspectRatio: "16:9",
+      brandNotes: "",
+      direction: { story: "", hero: "a boy and a girl, 15-20", setting: "a 7-Eleven in Thailand at 11 AM", storyboard: STORYBOARD, lighting: "", camera: "" },
+    });
+    for (const video of ["gemini", "bytedance"] as const) {
+      const id = createDirectorRun({ briefId: b.id, vendors: { script: "anthropic", image: "openai", video }, runCapUsd: 50 }).runId;
+      await waitIdle(id);
+      const snap = directorSnapshot(id)!;
+      expect(snap.run.status).toBe("completed");
+      const { coverageIssues } = await import("@/lib/director/script");
+      expect(snap.script!.storyboardBeats).toHaveLength(4);
+      expect(coverageIssues(snap.script!, STORYBOARD)).toEqual([]);
+      const { getDb } = await import("@/lib/db/client");
+      const { directorSteps } = await import("@/lib/db/schema");
+      const { eq } = await import("drizzle-orm");
+      const prompts = getDb().select().from(directorSteps).where(eq(directorSteps.runId, id)).all().filter((x) => x.step === "video").map((x) => x.prompt ?? "");
+      expect(prompts.length).toBeGreaterThan(0);
+      const loc = snap.script!.locations[0];
+      for (const p of prompts) {
+        expect(p).toContain(loc.layout);
+        expect(p).toMatch(/^BEATS$/m);
+        expect(p).toMatch(/^POSITIVE LOCKS$/m);
+        expect(p).not.toMatch(/cut to/i);
+        expect(/^ACTIVE REFERENCES$/m.test(p)).toBe(video === "bytedance");
+      }
+    }
   });
 });

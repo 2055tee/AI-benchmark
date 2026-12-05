@@ -1,4 +1,4 @@
-import type { DirectorScript, ScriptShot } from "./schemas";
+import { snapFov, type DirectorScript, type ScriptShot } from "./schemas";
 import type { DirectorStyle } from "./types";
 
 const MAX_CAST = 3;
@@ -19,6 +19,9 @@ export function normalizeScript(s: DirectorScript, range: { min: number; max: nu
     return { ...p, hero };
   });
   const propIds = new Set(props.map((p) => p.id));
+  // scripts stored before the storyboard fields have none of them: fill in the defaults
+  const beats = (s.storyboardBeats ?? []).filter((b, i, all) => b.id && all.findIndex((x) => x.id === b.id) === i);
+  const beatIds = new Set(beats.map((b) => b.id));
   const seen = new Set<string>();
   const shots = s.shots.slice(0, MAX_SHOTS).map((sh, i, all) => {
     let id = sh.id;
@@ -39,6 +42,14 @@ export function normalizeScript(s: DirectorScript, range: { min: number; max: nu
       locationId: locIds.has(sh.locationId) ? sh.locationId : s.locations[0].id,
       characterIds: sh.characterIds.filter((c) => charIds.has(c)),
       propIds: sh.propIds.filter((p) => propIds.has(p)),
+      camera: { ...sh.camera, lens: snapFov(sh.camera.lens) },
+      // unknown beat ids are dropped here; coverageIssues() asks the director to cover the beats that are missing
+      storyboardBeatIds: [...new Set((sh.storyboardBeatIds ?? []).filter((id) => beatIds.has(id)))],
+      inFrame: sh.inFrame ?? "",
+      productLook: sh.productLook ?? "",
+      cutBridge: sh.cutBridge ?? "",
+      actingTask: (sh.actingTask ?? []).filter((t) => charIds.has(t.characterId)),
+      foley: (sh.foley ?? []).filter((f) => f.sound?.trim()).map((f) => ({ ...f, atSec: Math.max(0, Number(f.atSec) || 0) })).sort((a, b) => a.atSec - b.atSec),
       cutToNext: i === all.length - 1 ? ("none" as const) : sh.cutToNext === "none" ? ("hard_cut" as const) : sh.cutToNext,
     };
   });
@@ -47,7 +58,7 @@ export function normalizeScript(s: DirectorScript, range: { min: number; max: nu
     const fitted = fitLengths(shots.map((x) => x.screenSec), maxTotalSec);
     shots.forEach((x, i) => (x.screenSec = Math.floor(fitted[i] * 10) / 10));
   }
-  return { ...s, characters, props, shots };
+  return { ...s, characters, props, storyboardBeats: beats, shots };
 }
 
 export const END_CARD_SEC = 2.5;
@@ -75,6 +86,20 @@ export const totalSeconds = (s: DirectorScript) => s.shots.reduce((a, x) => a + 
 /** On-screen length of a shot (scripts written before screenSec existed show the whole clip). */
 export const screenOf = (sh: { durationSec: number; screenSec?: number }) => (sh.screenSec && sh.screenSec > 0 ? sh.screenSec : sh.durationSec);
 export const editInOf = (sh: { editIn?: number }) => (sh.editIn && sh.editIn > 0 ? sh.editIn : 0);
+
+/**
+ * Where each shot of a take sits on the take's clock: its planned on-screen time laid end to end from 0 s.
+ * The beats prompt and the assembled blocks (acting task, foley, camera, blocking) use the same windows,
+ * so every timestamp in one video prompt agrees.
+ */
+export function takeWindows(shots: { durationSec: number; screenSec?: number }[]): { start: number; end: number }[] {
+  let t = 0;
+  return shots.map((x) => {
+    const start = t;
+    t += screenOf(x);
+    return { start: Math.round(start * 10) / 10, end: Math.round(t * 10) / 10 };
+  });
+}
 
 /** At most this many shots: every shot costs a full generated clip, however short it is on screen. */
 export const MAX_SHOTS = 8;
@@ -262,6 +287,13 @@ export function videoChecklist(s: DirectorScript, u: ScriptShot, style: Director
   }
   const loc = s.locations.find((l) => l.id === u.locationId);
   if (loc) items.push(loc.layout ? `The set keeps its floor plan in every frame and across every cut: ${loc.layout}. Nothing moves or turns into something else (a shelf never becomes a table or counter), and people stay where the blocking puts them` : `The place stays ${loc.name}`);
+  const shotsOf = ((u as Scene).shotIds?.length ? (u as Scene).shotIds.map((id) => s.shots.find((x) => x.id === id)).filter((x): x is ScriptShot => !!x) : [u]);
+  const looks = shotsOf.map((x) => x.productLook).filter(Boolean);
+  if (looks.length) items.push(`The product looks exactly as described in every frame it appears in: ${looks.join(" ")}`);
+  const frames = shotsOf.map((x) => x.inFrame).filter(Boolean);
+  if (frames.length) items.push(`The set piece in frame matches the plan in every beat, with the product in its planned place: ${frames.join(" ")}`);
+  const foley = shotsOf.flatMap((x) => (x.foley ?? []).map((f) => f.sound));
+  if (foley.length) items.push(`The moments that make these sounds are visible on screen (the sounds themselves are not judged): ${foley.join("; ")}`);
   items.push("No glitches: nothing appears, duplicates, morphs or melts; hands, faces and the product stay intact; no sudden jump to a different picture");
   if (u.characterIds.length && u.performance) items.push(`The acting reads clearly and naturally, not exaggerated or blank: ${u.performance}`);
   if ((u as Scene).shotIds?.length > 1) items.push("Across the take's internal cuts, people keep their sides of frame and their direction of movement, and eyelines match (no jarring flips)");
@@ -285,10 +317,26 @@ export function timingIssues(s: DirectorScript, budget: { max: number; min: numb
   for (const sh of s.shots)
     if (sh.screenSec < actionOf(sh) - 0.25) out.push(`${sh.id} is on screen ${sh.screenSec} s but its action takes ${actionOf(sh)} s at natural speed: give it the time or simplify the action.`);
   const need = s.shots.reduce((a, x) => a + actionOf(x), 0);
-  if (need > budget.max + 0.25) out.push(`The actions need ${need.toFixed(1)} s at natural speed but the ad is at most ${budget.max} s: DROP or MERGE beats (keep the core moment); never rush them.`);
+  if (need > budget.max + 0.25) out.push(`The actions need ${need.toFixed(1)} s at natural speed but the ad is at most ${budget.max} s: shorten or simplify the beats the client did not write (every storyboard beat stays) so each beat plays at natural speed.`);
   const screen = s.shots.reduce((a, x) => a + x.screenSec, 0);
   if (screen > budget.max + 0.05) out.push(`The screen times add up to ${screen.toFixed(1)} s, over the hard limit of ${budget.max} s.`);
   if (screen < budget.min - 0.25) out.push(`The screen times add up to only ${screen.toFixed(1)} s; the ad should run ${budget.min}-${budget.max} s: let the beats breathe.`);
+  return out;
+}
+
+/**
+ * The client's storyboard must be on screen: every beat in "storyboardBeats" is covered by at least one shot,
+ * and every beat id a shot lists exists. Plain code, no model call. `storyboard` is the client's own text:
+ * when it is given but the director split nothing out of it, that is an issue too.
+ */
+export function coverageIssues(s: DirectorScript, storyboard = ""): string[] {
+  const beats = s.storyboardBeats ?? [];
+  const listed = s.shots.flatMap((x) => x.storyboardBeatIds ?? []);
+  const covered = new Set(listed);
+  const out: string[] = [];
+  if (storyboard.trim() && !beats.length) out.push("The client gave a storyboard but storyboardBeats is empty: split the storyboard into numbered beats and cover each one in the shots.");
+  for (const b of beats) if (!covered.has(b.id)) out.push(`Storyboard beat ${b.id} is not in any shot: "${b.text}". Add it as its own beat.`);
+  for (const id of new Set(listed)) if (!beats.some((b) => b.id === id)) out.push(`A shot lists beat id ${id}, which is not in storyboardBeats.`);
   return out;
 }
 
