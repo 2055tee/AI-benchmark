@@ -1,14 +1,117 @@
-import { snapFov, type DirectorScript, type ScriptShot } from "./schemas";
+import { BEATS, CUTS, GRADES, snapFov, type DirectorScript, type DirectorWire, type ScriptShot } from "./schemas";
 import type { DirectorStyle } from "./types";
 
 const MAX_CAST = 3;
 const MAX_HERO_PROPS = 2;
 
+// ------------------------------------------------------------------ the wire format: what Claude writes -> the stored script
+
+const norm = (x: unknown) =>
+  String(x ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+
+/** A free-text answer -> the nearest allowed value: exact match, then one that contains the other, then the fallback. */
+export function snapTo<T extends string>(raw: unknown, allowed: readonly T[], fallback: T): T {
+  const v = norm(raw);
+  if (!v) return fallback;
+  return allowed.find((a) => a === v) ?? allowed.find((a) => v.includes(a) || a.includes(v)) ?? fallback;
+}
+
+type Beat = DirectorScript["storyboardBeats"][number];
+type Acting = ScriptShot["actingTask"][number];
+type Foley = ScriptShot["foley"][number];
+const parts = (x: string) => x.split("|").map((t) => t.trim());
+
+/** "b1 | text" -> { id: "b1", text }. An object in the stored shape passes through. null = malformed. */
+export function parseBeat(x: unknown): Beat | null {
+  if (x && typeof x === "object") {
+    const o = x as Partial<Beat>;
+    return o.id?.trim() && o.text?.trim() ? { id: o.id.trim(), text: o.text.trim() } : null;
+  }
+  const [id, ...rest] = parts(String(x ?? ""));
+  const text = rest.join(" | ").trim();
+  return id && /^[\w.-]+$/.test(id) && text ? { id, text } : null;
+}
+
+/** "characterId | direction | motive | goal | obstacle | tactic" -> object (a "|" inside the tactic is kept). */
+export function parseActing(x: unknown): Acting | null {
+  if (x && typeof x === "object") {
+    const o = x as Partial<Acting>;
+    const t = { characterId: o.characterId?.trim(), direction: o.direction?.trim(), motive: o.motive?.trim(), goal: o.goal?.trim(), obstacle: o.obstacle?.trim(), tactic: o.tactic?.trim() };
+    return Object.values(t).every(Boolean) ? (t as Acting) : null;
+  }
+  const p = parts(String(x ?? ""));
+  if (p.length < 6) return null;
+  const t = { characterId: p[0], direction: p[1], motive: p[2], goal: p[3], obstacle: p[4], tactic: p.slice(5).join(" | ").trim() };
+  return Object.values(t).every(Boolean) ? t : null;
+}
+
+/** "atSec | sound" -> object ("2.1 s | crisp snap" is fine too). */
+export function parseFoley(x: unknown): Foley | null {
+  if (x && typeof x === "object") {
+    const o = x as Partial<Foley>;
+    return Number.isFinite(Number(o.atSec)) && o.sound?.trim() ? { atSec: Number(o.atSec), sound: o.sound.trim() } : null;
+  }
+  const [at, ...rest] = parts(String(x ?? ""));
+  const atSec = parseFloat(at ?? "");
+  const sound = rest.join(" | ").trim();
+  return Number.isFinite(atSec) && atSec >= 0 && sound ? { atSec, sound } : null;
+}
+
+/** Parses a list of entries, skips malformed ones (trimmed, never thrown) and reports each skipped entry in `warnings`. */
+function parseList<T>(list: unknown, one: (x: unknown) => T | null, where: string, warnings: string[]): T[] {
+  if (!Array.isArray(list)) return [];
+  const out: T[] = [];
+  list.forEach((x, i) => {
+    const v = one(x);
+    if (v) out.push(v);
+    else warnings.push(`skipped ${where}[${i}]: ${JSON.stringify(x).slice(0, 120)}`);
+  });
+  return out;
+}
+
+/**
+ * What Claude wrote (string lists, plain-string enums) -> the stored script shape: the string entries are parsed
+ * into objects and grade, beat, cutToNext and lens are snapped to the nearest allowed value. A stored script
+ * passes through unchanged, so this is safe to call on either. directorScriptSchema validates the result.
+ */
+export function fromWire(w: DirectorWire | DirectorScript, warnings: string[] = []): DirectorScript {
+  const shots = (w.shots ?? []).map((sh, i, all) => {
+    const x = sh as unknown as Record<string, unknown> & { camera: Record<string, unknown> };
+    return {
+      ...sh,
+      beat: snapTo(x.beat, BEATS, i === 0 ? "hook" : i === all.length - 1 ? "close" : "build"),
+      cutToNext: snapTo(x.cutToNext, CUTS, "hard_cut"),
+      camera: { ...x.camera, lens: snapFov(x.camera?.lens) },
+      actingTask: parseList(x.actingTask, parseActing, `shots[${i}].actingTask`, warnings),
+      foley: parseList(x.foley, parseFoley, `shots[${i}].foley`, warnings),
+    };
+  });
+  return { ...w, grade: snapTo(w.grade, GRADES, "neutral"), storyboardBeats: parseList(w.storyboardBeats, parseBeat, "storyboardBeats", warnings), shots } as unknown as DirectorScript;
+}
+
+/** The inverse, for showing the director its own draft in the format it writes (the revision prompt). */
+export function scriptToWire(s: DirectorScript) {
+  return {
+    ...s,
+    storyboardBeats: (s.storyboardBeats ?? []).map((b) => `${b.id} | ${b.text}`),
+    shots: s.shots.map((sh) => ({
+      ...sh,
+      actingTask: (sh.actingTask ?? []).map((t) => [t.characterId, t.direction, t.motive, t.goal, t.obstacle, t.tactic].join(" | ")),
+      foley: (sh.foley ?? []).map((f) => `${f.atSec} | ${f.sound}`),
+    })),
+  };
+}
+
 /**
  * Makes a model-written script safe to run: whole-second shot lengths inside the allowed range,
  * unique shot ids, no references to people/places/props that do not exist, last cut "none".
+ * Accepts what Claude wrote (see fromWire) or a stored script; `warnings` collects skipped malformed entries.
  */
-export function normalizeScript(s: DirectorScript, range: { min: number; max: number }, maxTotalSec?: number): DirectorScript {
+export function normalizeScript(input: DirectorScript | DirectorWire, range: { min: number; max: number }, maxTotalSec?: number, warnings: string[] = []): DirectorScript {
+  const s = fromWire(input, warnings);
   const characters = s.characters.slice(0, MAX_CAST);
   const charIds = new Set(characters.map((c) => c.id));
   const locIds = new Set(s.locations.map((l) => l.id));

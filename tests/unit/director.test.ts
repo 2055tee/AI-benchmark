@@ -11,9 +11,13 @@ import { isDirectorActive, videoLadder } from "@/lib/director/runner";
 import { addNote, createDirectorRun, directorSnapshot, estimateDirector, directorConfig, rerollFromNote, resumeDirector } from "@/lib/director/service";
 import { normalizeScript, shotRange } from "@/lib/director/script";
 import { transitionGraph } from "@/lib/director/stitch";
-import { directorMockObject } from "@/lib/providers/mock-director";
+import { directorMockScript } from "@/lib/providers/mock-director";
+import { fromWire } from "@/lib/director/script";
 import { directorScriptSchema } from "@/lib/director/schemas";
 import { findFfmpeg } from "@/lib/media";
+
+/** The mock director's script as Claude would write it, parsed into the stored shape. */
+const mockScript = (ctx: Parameters<typeof directorMockScript>[0]) => directorScriptSchema.parse(fromWire(directorMockScript(ctx)));
 
 const VENDORS = { script: "anthropic", image: "openai", video: "bytedance" } as const;
 
@@ -41,7 +45,7 @@ describe("Director pipeline: helpers", () => {
   });
 
   it("normalizeScript keeps the director's screen time, makes the clip long enough, fixes ids", () => {
-    const raw = directorScriptSchema.parse(directorMockObject("director_script", { durationSec: 12, range: { min: 4, max: 10 } }, "x"));
+    const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
     // a 0.8 s flash cut from a too-short clip request
     Object.assign(raw.shots[0], { durationSec: 2.4, screenSec: 0.8, editIn: 1.5 });
     // a clip longer than the model allows, and a window that runs past the clip end
@@ -258,7 +262,7 @@ describe("Director pipeline: the editor watches every clip", () => {
 describe("Director pipeline: scenes (one continuous take per scene)", () => {
   it("groups shots by place and moment, and splits takes the model cannot make", async () => {
     const { scenesOf } = await import("@/lib/director/script");
-    const raw = directorScriptSchema.parse(directorMockObject("director_script", { durationSec: 12, range: { min: 4, max: 10 } }, "x"));
+    const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
     const s = normalizeScript(raw, { min: 4, max: 10 });
     s.shots.forEach((sh, i) => Object.assign(sh, { locationId: i < 3 ? "l1" : "l2", screenSec: 2, cutToNext: i === s.shots.length - 1 ? "none" : "cut_on_action" }));
     s.locations.push({ id: "l2", name: "balcony", description: "small balcony", timeOfDay: "morning", layout: "railing at the front", lighting: "soft daylight" });
@@ -298,7 +302,7 @@ describe("Director pipeline: the ad never runs longer than the brief", () => {
     expect(adBudget({ durationSec: 15, endCard: { enabled: true } })).toEqual({ max: 12.5, min: 10.5 });
     expect(fitLengths([4, 4, 4], 15)).toEqual([4, 4, 4]);
     expect(fitLengths([6, 6, 6], 12).reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(12);
-    const raw = directorScriptSchema.parse(directorMockObject("director_script", { durationSec: 12, range: { min: 4, max: 10 } }, "x"));
+    const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
     raw.shots.forEach((sh) => (sh.screenSec = 4));
     const s = normalizeScript(raw, { min: 4, max: 10 }, 12);
     expect(s.shots.reduce((a, x) => a + x.screenSec, 0)).toBeLessThanOrEqual(12);
@@ -328,7 +332,7 @@ describe("Director pipeline: realism and specific direction", () => {
 
   it("keyframe and video checks verify the acting and realism", async () => {
     const { keyframeChecklist, videoChecklist } = await import("@/lib/director/script");
-    const raw = directorScriptSchema.parse(directorMockObject("director_script", { durationSec: 12, range: { min: 4, max: 10 } }, "x"));
+    const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
     const s = normalizeScript(raw, { min: 4, max: 10 });
     const sh = s.shots.find((x) => x.characterIds.length && x.performance)!;
     expect(keyframeChecklist(s, sh, "realistic").join("\n")).toMatch(/Expressions and body language read as written/);
@@ -340,7 +344,7 @@ describe("Director pipeline: realism and specific direction", () => {
 describe("Director pipeline: fewer beats, fully played", () => {
   it("flags rushed beats and beats that need more time than the ad has", async () => {
     const { timingIssues, enforceTiming } = await import("@/lib/director/script");
-    const raw = directorScriptSchema.parse(directorMockObject("director_script", { durationSec: 12, range: { min: 4, max: 10 } }, "x"));
+    const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
     const s = normalizeScript(raw, { min: 4, max: 10 });
     s.shots.forEach((sh) => Object.assign(sh, { screenSec: 1.2, actionSec: 4.5 }));
     const issues = timingIssues(s, { max: 12, min: 10 });
@@ -405,7 +409,7 @@ describe("Director pipeline: floor plan, blocking and storyboard", () => {
     const text = P.scriptPrompt(listBriefs()[0], "realistic", { min: 4, max: 10 }, { product: 0, characters: 0, locations: 0 });
     expect(text).toContain("SET, BLOCKING AND CONTINUITY");
     expect(text).toMatch(/layout, lighting/);
-    const raw = directorScriptSchema.parse(directorMockObject("director_script", { durationSec: 12, range: { min: 4, max: 10 } }, "x"));
+    const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
     const s = normalizeScript(raw, { min: 4, max: 10 });
     const sh = s.shots[0];
     expect(keyframeChecklist(s, sh, "realistic").join("\n")).toMatch(/matches the floor plan/);
@@ -439,7 +443,7 @@ const CROISSANT_BEATS = [
 const STORYBOARD = CROISSANT_BEATS.map((b) => b.text).join("\n");
 
 function sampleScript() {
-  const raw = directorScriptSchema.parse(directorMockObject("director_script", { durationSec: 12, range: { min: 4, max: 10 }, storyboard: STORYBOARD }, "croissant"));
+  const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 }, storyboard: STORYBOARD });
   return normalizeScript(raw, { min: 4, max: 10 });
 }
 
@@ -507,7 +511,7 @@ describe("Director pipeline: the video prompt is assembled from the plan", () =>
   });
 
   it("an old script without the new fields still parses, normalises and assembles", () => {
-    const raw: any = JSON.parse(JSON.stringify(directorMockObject("director_script", { durationSec: 12, range: { min: 4, max: 10 } }, "old")));
+    const raw: any = JSON.parse(JSON.stringify(mockScript({ durationSec: 12, range: { min: 4, max: 10 } })));
     delete raw.storyboardBeats;
     for (const sh of raw.shots) {
       for (const k of ["storyboardBeatIds", "inFrame", "productLook", "cutBridge", "actingTask", "foley"]) delete sh[k];
@@ -610,5 +614,116 @@ describe("Director pipeline: storyboard coverage", () => {
         expect(/^ACTIVE REFERENCES$/m.test(p)).toBe(video === "bytedance");
       }
     }
+  });
+});
+
+// ------------------------------------------------------------------ the schema sent to Claude must stay small
+
+import { claudeSchema } from "@/lib/providers/anthropic";
+import { toJsonSchema } from "@/lib/providers/base";
+import { directorPlanWireSchema, directorShotsWireSchema } from "@/lib/director/schemas";
+import { parseActing, parseBeat, parseFoley, scriptToWire, snapTo } from "@/lib/director/script";
+
+describe("Director pipeline: the schema sent to Claude", () => {
+  const sent = (schema: Parameters<typeof toJsonSchema>[0]) => claudeSchema(toJsonSchema(schema)) as any;
+  const plan = sent(directorPlanWireSchema);
+  const shots = sent(directorShotsWireSchema);
+  const shotProps = shots.properties.shots.items.properties;
+
+  it("has no \"default\" anywhere, and plain strings (no enum) for grade, beat, cutToNext and lens", () => {
+    const text = JSON.stringify([plan, shots]);
+    expect(text).not.toContain('"default"');
+    expect(plan.properties.grade).toEqual({ type: "string" });
+    expect(shotProps.beat).toEqual({ type: "string" });
+    expect(shotProps.cutToNext).toEqual({ type: "string" });
+    expect(shotProps.camera.properties.lens).toEqual({ type: "string" });
+    // no enum at all in what Claude gets
+    expect(text).not.toContain('"enum"');
+  });
+
+  it("sends nested object lists as string lists", () => {
+    expect(plan.properties.storyboardBeats).toEqual({ type: "array", items: { type: "string" } });
+    expect(shotProps.actingTask).toEqual({ type: "array", items: { type: "string" } });
+    expect(shotProps.foley).toEqual({ type: "array", items: { type: "string" } });
+  });
+
+  it("stays well under the size Claude refused (a whole-script schema of about 3,300 characters; the limit is near 3,100)", () => {
+    expect(JSON.stringify(plan).length).toBeLessThan(2500);
+    expect(JSON.stringify(shots).length).toBeLessThan(2500);
+  });
+
+  it("acting tasks, foley and beats written as strings parse back to the same objects", () => {
+    const s = mockScript({ durationSec: 12, range: { min: 4, max: 10 }, storyboard: STORYBOARD });
+    const withTasks = { ...s, shots: s.shots.map((sh, i) => ({ ...sh, foley: i === 0 ? [{ atSec: 2.1, sound: "crisp snap of the chocolate shell, then flaky crackle" }] : sh.foley })) };
+    expect(withTasks.shots.some((x) => x.actingTask.length)).toBe(true);
+    expect(withTasks.storyboardBeats.length).toBe(4);
+    const warnings: string[] = [];
+    const back = fromWire(scriptToWire(withTasks) as never, warnings);
+    expect(back.storyboardBeats).toEqual(withTasks.storyboardBeats);
+    expect(back.shots.map((x) => x.actingTask)).toEqual(withTasks.shots.map((x) => x.actingTask));
+    expect(back.shots.map((x) => x.foley)).toEqual(withTasks.shots.map((x) => x.foley));
+    expect(warnings).toEqual([]);
+    // and the wire form really is strings
+    expect(typeof scriptToWire(withTasks).shots[0].foley[0]).toBe("string");
+  });
+
+  it("the parsers trim, keep a \"|\" inside the tactic, and skip malformed entries with a warning", () => {
+    expect(parseBeat("  b2 |  They see one croissant left ")).toEqual({ id: "b2", text: "They see one croissant left" });
+    expect(parseBeat("no separator")).toBeNull();
+    expect(parseBeat("two words | text")).toBeNull();
+    expect(parseActing(" c1 | d | m | g | o | looks at the pack | then at him ")).toEqual({ characterId: "c1", direction: "d", motive: "m", goal: "g", obstacle: "o", tactic: "looks at the pack | then at him" });
+    expect(parseActing("c1 | d | m | g")).toBeNull();
+    expect(parseActing("c1 | d | m | g | o | ")).toBeNull();
+    expect(parseFoley("2.1 | snap")).toEqual({ atSec: 2.1, sound: "snap" });
+    expect(parseFoley("2.1 s | snap")).toEqual({ atSec: 2.1, sound: "snap" });
+    expect(parseFoley("soon | snap")).toBeNull();
+    expect(parseFoley("3 |")).toBeNull();
+
+    const s = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
+    const wire: any = JSON.parse(JSON.stringify(scriptToWire(s)));
+    wire.shots[0].actingTask = ["c1 | only | three | parts", ...wire.shots[0].actingTask];
+    wire.shots[0].foley = ["when? | boom", "1 | ok"];
+    wire.storyboardBeats = ["b1 | fine", "broken"];
+    const warnings: string[] = [];
+    const out = normalizeScript(wire, { min: 4, max: 10 }, undefined, warnings);
+    expect(out.shots[0].foley).toEqual([{ atSec: 1, sound: "ok" }]);
+    expect(out.shots[0].actingTask).toHaveLength(1);
+    expect(out.storyboardBeats).toEqual([{ id: "b1", text: "fine" }]);
+    expect(warnings).toHaveLength(3);
+    expect(warnings.join("\n")).toMatch(/skipped shots\[0\]\.actingTask\[0\]/);
+    expect(warnings.join("\n")).toMatch(/skipped shots\[0\]\.foley\[0\]/);
+    expect(warnings.join("\n")).toMatch(/skipped storyboardBeats\[1\]/);
+  });
+
+  it("snaps grade, beat, cutToNext and lens to the nearest allowed value, and the zod enums validate the result", () => {
+    expect(snapTo("Warm tones", ["neutral", "warm", "cool", "punchy", "soft"] as const, "neutral")).toBe("warm");
+    expect(snapTo("totally new", ["neutral", "warm"] as const, "neutral")).toBe("neutral");
+    const s = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
+    const wire: any = JSON.parse(JSON.stringify(scriptToWire(s)));
+    wire.grade = "Cool, desaturated";
+    Object.assign(wire.shots[0], { beat: "Build-up", cutToNext: "cut on action" });
+    wire.shots[0].camera.lens = "85mm";
+    wire.shots[1].cutToNext = "fade to black";
+    const out = directorScriptSchema.parse(normalizeScript(wire, { min: 4, max: 10 }));
+    expect(out.grade).toBe("cool");
+    expect(out.shots[0]).toMatchObject({ beat: "build", cutToNext: "cut_on_action" });
+    expect(out.shots[0].camera.lens).toBe("29° FOV");
+    expect(out.shots[1].cutToNext).toBe("hard_cut");
+  });
+
+  it("the plan and shots prompts each ask for their half; the shots prompt carries the plan", async () => {
+    const P = await import("@/lib/director/prompts");
+    const brief = listBriefs()[0];
+    const a = { product: 0, characters: 0, locations: 0 };
+    const planText = P.scriptPrompt(brief, "realistic", { min: 4, max: 10 }, a, "plan");
+    const shotsText = P.scriptPrompt(brief, "realistic", { min: 4, max: 10 }, a, "shots", { title: "THE-PLAN-MARKER" });
+    expect(planText).toMatch(/STEP 1 OF 2/);
+    expect(planText).toMatch(/Return JSON with: title, logline/);
+    expect(planText).not.toMatch(/Return JSON with:.*shots \[/);
+    expect(shotsText).toMatch(/STEP 2 OF 2/);
+    expect(shotsText).toContain("THE-PLAN-MARKER");
+    expect(shotsText).toMatch(/Return JSON with: shots \[/);
+    expect(shotsText).toContain('"atSec | sound"');
+    expect(shotsText).toContain('"characterId | direction | motive | goal | obstacle | tactic"');
   });
 });

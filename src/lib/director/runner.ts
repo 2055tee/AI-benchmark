@@ -20,14 +20,18 @@ import {
   breakdownSchema,
   characterSheetSchema,
   checkSchema,
+  directorPlanWireSchema,
   directorScriptSchema,
+  directorShotsWireSchema,
   editSchema,
   scenePromptSchema,
   pickSchema,
   type EditDecision,
   type Breakdown,
   type CheckResult,
+  type DirectorPlanWire,
   type DirectorScript,
+  type DirectorShotsWire,
   type ScriptShot,
 } from "./schemas";
 import * as P from "./prompts";
@@ -50,6 +54,7 @@ import {
   enforceTiming,
   timingIssues,
   coverageIssues,
+  scriptToWire,
 } from "./script";
 import { assemblePrompt } from "./assemble";
 import { clipFrames, stitchWithCuts } from "./stitch";
@@ -312,7 +317,7 @@ const uploadImg = (a: AssetImage): Img => ({ path: a.path, mime: a.mime });
 
 async function doScript(ctx: Ctx): Promise<DirectorScript> {
   const up = uploads(ctx.brief);
-  const prompt = P.scriptPrompt(ctx.brief, ctx.cfg.style, ctx.cfg.shotSec, { product: up.product.length, characters: up.characters.length, locations: up.locations.length });
+  const planPrompt = P.scriptPrompt(ctx.brief, ctx.cfg.style, ctx.cfg.shotSec, { product: up.product.length, characters: up.characters.length, locations: up.locations.length }, "plan");
   const images = [
     ...up.product.map((x) => readImage(uploadImg(x), "client product photo")),
     ...up.characters.map((x, i) => readImage(uploadImg(x), `client character photo ${i + 1}`)),
@@ -323,27 +328,41 @@ async function doScript(ctx: Ctx): Promise<DirectorScript> {
   if (done) return done.output;
   const mockCtx = { product: ctx.brief.product, storyboard: ctx.brief.direction?.storyboard ?? "", durationSec: ctx.brief.durationSec, range: ctx.cfg.shotSec, uploads: { characters: up.characters.length, locations: up.locations.length } };
   const budget = adBudget(ctx.brief);
-  const draft = await step(ctx, { key: "script:draft", step: "script", vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt, estUsd: textEst(ctx, 5000, 9000) }, async (id) => {
-    const res = await structured(ctx, id, "director_script", prompt, directorScriptSchema, images, mockCtx);
-    return { ...res, output: normalizeScript(res.output, ctx.cfg.shotSec) };
+  // Claude cannot take the whole script as one schema (the grammar is too large), so it is asked twice:
+  // call 1 writes the plan (story, storyboard beats, product, cast, places), call 2 writes the shots from that plan.
+  // What Claude writes (string lists, plain-string enums) is merged, parsed back into the stored shape and snapped
+  // by normalizeScript(), and validated by directorScriptSchema.
+  const warnings: string[] = [];
+  const toScript = (plan: DirectorPlanWire, shots: DirectorShotsWire) => {
+    const sc = directorScriptSchema.parse(normalizeScript({ ...plan, shots: shots.shots }, ctx.cfg.shotSec, undefined, warnings));
+    return sc;
+  };
+  const planned = await step(ctx, { key: "script:plan", step: "script", vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt: planPrompt, estUsd: textEst(ctx, 5000, 3500) }, (id) =>
+    structured(ctx, id, "director_plan", planPrompt, directorPlanWireSchema, images, mockCtx),
+  );
+  const prompt = P.scriptPrompt(ctx.brief, ctx.cfg.style, ctx.cfg.shotSec, { product: up.product.length, characters: up.characters.length, locations: up.locations.length }, "shots", planned.output);
+  const draft = await step(ctx, { key: "script:draft", step: "script", vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt, estUsd: textEst(ctx, 6500, 7000) }, async (id) => {
+    const res = await structured(ctx, id, "director_script", prompt, directorShotsWireSchema, images, mockCtx);
+    return { ...res, output: toScript(planned.output, res.output) };
   });
-  // step 1b: real-time timing. One revision by the director if its draft rushes beats or breaks the length
+  // step 1b: real-time timing and storyboard coverage. One revision by the director (the shots again) if its draft breaks them
   let script = draft.output;
   const storyboard = ctx.brief.direction?.storyboard ?? "";
   // timing and storyboard coverage are both fixed by the one revision pass (no extra model call to find the issues)
   const check = (sc: DirectorScript) => [...timingIssues(sc, budget), ...coverageIssues(sc, storyboard)];
   const issues = check(script);
   if (issues.length) {
-    const rp = P.revisePrompt(prompt, script, issues);
-    const revised = await step(ctx, { key: "script:revise", step: "script", attempt: 2, vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt: rp, estUsd: textEst(ctx, 12000, 9000) }, async (id) => {
-      const res = await structured(ctx, id, "director_script", rp, directorScriptSchema, images, mockCtx);
-      return { ...res, output: normalizeScript(res.output, ctx.cfg.shotSec) };
+    const rp = P.revisePrompt(prompt, { shots: scriptToWire(script).shots }, issues);
+    const revised = await step(ctx, { key: "script:revise", step: "script", attempt: 2, vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt: rp, estUsd: textEst(ctx, 13000, 7000) }, async (id) => {
+      warnings.length = 0; // only the entries skipped in the script that is used are reported
+      const res = await structured(ctx, id, "director_script", rp, directorShotsWireSchema, images, mockCtx);
+      return { ...res, output: toScript(planned.output, res.output) };
     }).catch(nonFatal);
     if (revised) script = revised.output;
   }
   const remaining = check(script);
   const final = enforceTiming(script, ctx.cfg.shotSec, budget);
-  const r = await step(ctx, { key: "script", step: "scriptfinal", item: null }, async () => ({ output: { ...final, timing: { draftIssues: issues, afterRevision: remaining, enforced: timingIssues(script, budget).length > 0 } } }));
+  const r = await step(ctx, { key: "script", step: "scriptfinal", item: null }, async () => ({ output: { ...final, timing: { draftIssues: issues, afterRevision: remaining, enforced: timingIssues(script, budget).length > 0 }, warnings } }));
   return r.output;
 }
 

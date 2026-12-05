@@ -16,9 +16,10 @@ import {
 /**
  * Claude's structured outputs reject some JSON-schema constraints (numeric and string bounds,
  * maxItems, minItems above 1). Drop them from the schema sent to Claude; the app still validates
- * every result against the full Zod schema afterwards, exactly as for the other vendors.
+ * every result against the full Zod schema afterwards, exactly as for the other vendors. "default" is dropped too:
+ * it only adds grammar size, and the Zod defaults are applied after parsing.
  */
-const UNSUPPORTED = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "maxItems"];
+const UNSUPPORTED = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "maxItems", "default"];
 export function claudeSchema(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(claudeSchema);
   if (!node || typeof node !== "object") return node;

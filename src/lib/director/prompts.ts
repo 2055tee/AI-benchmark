@@ -50,7 +50,26 @@ export interface UploadSummary {
 
 // ------------------------------------------------------------------ step 1
 
-export function scriptPrompt(b: Brief, style: DirectorStyle, range: { min: number; max: number }, uploads: UploadSummary): string {
+// What the director returns. Claude's schema is small (see directorWireSchema), so lists of objects are lists of
+// "a | b | c" strings, and the allowed values of the enums are named here instead of in the schema.
+const PLAN_FIELDS = `title, logline, tagline (short end line), grade ("warm" | "cool" | "punchy" | "soft" | "neutral"), story {hook, build, payoff, close}, storyboardBeats ["b1 | text", "b2 | text", ...], product {name, description, packaging, keyFeatures}, characters [{id, name, role, appearance, wardrobe, keyFeatures}], locations [{id, name, description, timeOfDay, layout, lighting}], props [{id, name, description, hero}]`;
+const SHOT_FIELDS = `shots [{id, beat ("hook" | "build" | "payoff" | "close"), durationSec, screenSec, editIn, actionSec, locationId, characterIds, propIds, productVisible, action, performance, blocking, camera {angle, lens (a number of degrees: 8, 12, 18, 29, 47, 63, 84 or 107), framing, movement}, lighting, sound, startState, endState, cutToNext ("cut_on_action" | "match_cut" | "insert" | "whip_pan" | "dissolve" | "hard_cut" | "none"), cutNote, storyboardBeatIds ["b1", ...], inFrame, productLook, cutBridge, actingTask ["characterId | direction | motive | goal | obstacle | tactic", ...], foley ["atSec | sound", ...]}]`;
+
+/**
+ * "all": one answer with everything (tests, and the shape of the whole task).
+ * "plan" and "shots": the two requests the pipeline really sends, because the schema for everything at once is too big
+ * for Claude. The shots request carries the finished plan.
+ */
+export type ScriptPart = "all" | "plan" | "shots";
+function returnLine(part: ScriptPart, plan?: unknown): string {
+  if (part === "plan")
+    return `THIS IS STEP 1 OF 2: write the plan only. Do not write the shots yet: they are written in step 2, from your plan, so plan the cast, the places, the floor plans and the storyboard beats that the shots will need.\nReturn JSON with: ${PLAN_FIELDS}.`;
+  if (part === "shots")
+    return `THIS IS STEP 2 OF 2: the plan below is already written. Write the shots now, using exactly its ids, names, floor plans and storyboard beats. Every storyboard beat of the plan is covered by at least one shot.\n\nTHE PLAN (JSON)\n${JSON.stringify(plan ?? {})}\n\nReturn JSON with: ${SHOT_FIELDS}.`;
+  return `Return JSON with: ${PLAN_FIELDS}, ${SHOT_FIELDS}.`;
+}
+
+export function scriptPrompt(b: Brief, style: DirectorStyle, range: { min: number; max: number }, uploads: UploadSummary, part: ScriptPart = "all", plan?: unknown): string {
   const up: string[] = [];
   if (uploads.product) up.push("- The images labelled \"client product photo\" show the REAL product. Describe the product exactly as it looks there.");
   if (uploads.characters)
@@ -78,7 +97,7 @@ STORY
 - The same characters carry the story through every shot. Keep the cast small: 0 to 3 people.
 
 STORYBOARD FIDELITY
-- When the client gives a storyboard, first split it into numbered beats in "storyboardBeats" (ids b1, b2, ...; one beat is one event the client wrote, in the client's order, in the client's own words). Every beat appears on screen, in order, and each shot lists the beat ids it covers in "storyboardBeatIds". When the client gives no storyboard, "storyboardBeats" and every "storyboardBeatIds" are [].
+- When the client gives a storyboard, first split it into numbered beats in "storyboardBeats", one string per beat written "id | text" (e.g. "b1 | A boy and a girl run into the store"; ids b1, b2, ...; one beat is one event the client wrote, in the client's order, in the client's own words; no "|" inside the text). Every beat appears on screen, in order, and each shot lists the beat ids it covers in "storyboardBeatIds" (a list such as ["b1", "b2"]). When the client gives no storyboard, "storyboardBeats" and every "storyboardBeatIds" are [].
 - Every storyboard beat stays in the ad. When the story does not fit the length, shorten the beats you added yourself and simplify actions, and say what you shortened in "logline". Merge only beats the client did not write.
 - A discovery beat (someone notices something) is shown by the look, then the object, in ONE camera move that follows the eyeline. The discovered object is visible in the shot before the discovery.
 
@@ -121,11 +140,11 @@ SET, BLOCKING AND CONTINUITY (plan the shoot like a real production, before any 
 - cutBridge (every shot except the last, "" for the last): the set piece, product state and hand and body positions that are identical on both sides of the cut into the next shot.
 
 ACTING
-- actingTask (one entry for every person in frame; [] when nobody is): characterId, direction, motive, goal, obstacle, tactic. direction is the one unspoken direction the whole scene plays towards (shared by everyone in it, and separate from the ad's purpose); motive is why this person pushes that direction; goal is their personal fight in the scene; obstacle is what presses against the direction; tactic is what they DO to the other person or the object, with the eye-work as the action ("checks both of her eyes for a spark of trust", "steals a look at the pack and snaps back before he turns"). Silent people and listeners get a task too.
+- actingTask (one string for every person in frame; [] when nobody is), written "characterId | direction | motive | goal | obstacle | tactic": six parts separated by " | ", with no "|" inside a part (e.g. "c1 | keep it painless | for her mother | send him off strong | the real feeling pressing up | packs the socks and steals a look at him, snapping back when he looks up"). direction is the one unspoken direction the whole scene plays towards (shared by everyone in it, and separate from the ad's purpose); motive is why this person pushes that direction; goal is their personal fight in the scene; obstacle is what presses against the direction; tactic is what they DO to the other person or the object, with the eye-work as the action ("checks both of her eyes for a spark of trust", "steals a look at the pack and snaps back before he turns"). Silent people and listeners get a task too.
 - Characters play the task, and the audience reads the feeling from the task. "performance" holds gaze and gestures only.
 
 FOLEY
-- foley (every shot with eating or handling of the product or a prop; [] otherwise): a list of { atSec, sound } where atSec is seconds from the start of that shot's action and sound is one specific sound, e.g. { "atSec": 2.1, "sound": "crisp snap of the chocolate shell, then flaky crackle" }. Every bite, tear, pour, unwrap, grab and set-down of the product gets an entry.
+- foley (every shot with eating or handling of the product or a prop; [] otherwise): a list of strings written "atSec | sound", where atSec is seconds from the start of that shot's action and sound is one specific sound, e.g. "2.1 | crisp snap of the chocolate shell, then flaky crackle". Every bite, tear, pour, unwrap, grab and set-down of the product gets an entry.
 
 WRITING
 - Write every field as what is visible: what is in frame, what the camera does, what the hands and eyes do.
@@ -157,7 +176,7 @@ PRODUCT AND PACKAGING
 - Use the real brand name exactly as given. A prop or story name stays a name ("the last croissant" is not a brand).
 - Every packaged unit in the ad (on the shelf, in a hand, in a crate, opened on a lap) is that same packaging. A prop may hold several units (a crate of the product), but the units in it are the product as described.
 
-Return JSON with: title, logline, tagline (short end line), grade, story {hook, build, payoff, close}, storyboardBeats [{id, text}], product {name, description, packaging, keyFeatures}, characters [{id, name, role, appearance, wardrobe, keyFeatures}], locations [{id, name, description, timeOfDay, layout, lighting}], props [{id, name, description, hero}], shots [{id, beat ("hook" | "build" | "payoff" | "close"), durationSec, screenSec, editIn, actionSec, locationId, characterIds, propIds, productVisible, action, performance, blocking, camera {angle, lens, framing, movement}, lighting, sound, startState, endState, cutToNext, cutNote, storyboardBeatIds, inFrame, productLook, cutBridge, actingTask [{characterId, direction, motive, goal, obstacle, tactic}], foley [{atSec, sound}]}].`;
+${returnLine(part, plan)}`;
 }
 
 // ------------------------------------------------------------------ step 2: reference images
@@ -370,5 +389,5 @@ ${JSON.stringify(draft)}
 THE DRAFT BREAKS THESE RULES:
 ${issues.map((x) => `- ${x}`).join("\n")}
 
-Rewrite the whole script so it follows every rule above. Fix the timing by shortening or simplifying the beats the client did not write, so every shot is fully played at natural speed. Add every missing storyboard beat as its own beat and list its id in storyboardBeatIds. Keep the story's core moment, the cast, the product and everything that already works. Return the complete script JSON in the same format.`;
+Rewrite the whole script so it follows every rule above. Fix the timing by shortening or simplifying the beats the client did not write, so every shot is fully played at natural speed. Add every missing storyboard beat as its own beat and list its id in storyboardBeatIds. Keep the story's core moment, the cast, the product and everything that already works. Return the complete JSON in the same format as the Return line above.`;
 }

@@ -26,10 +26,20 @@ export interface DirectorMockContext {
 
 const CUTS = ["cut_on_action", "insert", "match_cut", "whip_pan", "dissolve"] as const;
 
+/** The whole script as Claude writes it (string lists), before it is split into the plan and the shots. */
+export function directorMockScript(ctx: DirectorMockContext): any {
+  return directorMockObject("director_script_full", ctx, "");
+}
+
 export function directorMockObject(schemaName: string, ctx: DirectorMockContext, prompt: string): unknown {
+  // the director is asked twice (plan, then shots); both answers come from the same script so they agree
+  if (schemaName === "director_plan" || schemaName === "director_script") {
+    const { shots, ...plan } = directorMockScript(ctx);
+    return schemaName === "director_plan" ? plan : { shots };
+  }
   const rng = rngFrom(`${schemaName}|${prompt}`);
   switch (schemaName) {
-    case "director_script": {
+    case "director_script_full": {
       const range = ctx.range ?? { min: 4, max: 8 };
       const total = ctx.durationSec ?? 12;
       // quick cuts: about 2 s on screen per shot, each cut from a clip of the shortest length
@@ -50,7 +60,7 @@ export function directorMockObject(schemaName: string, ctx: DirectorMockContext,
         tagline: "Start it right",
         grade: "warm",
         story: { hook: "A blaring alarm, a hand slaps it off.", build: "She drags herself to the kitchen.", payoff: `${prod} wakes her up with a smile.`, close: `${prod} hero shot on the counter.` },
-        storyboardBeats,
+        storyboardBeats: storyboardBeats.map((b) => `${b.id} | ${b.text}`),
         product: { name: prod, description: `${prod}, a matte green bottle with a gold cap and a cream label.`, packaging: "matte green glass bottle with a gold screw cap and a cream paper label", keyFeatures: ["matte green bottle", "gold cap", "cream label with dark serif logo"] },
         characters: Array.from({ length: nChars }, (_, i) => ({
           id: `c${i + 1}`,
@@ -87,8 +97,8 @@ export function directorMockObject(schemaName: string, ctx: DirectorMockContext,
           inFrame: "the long oak counter under the window, the bottle standing on it at her right hand",
           productLook: i >= n - 2 ? "matte green glass bottle with a gold screw cap and a cream paper label, upright on the counter" : "",
           cutBridge: i === n - 1 ? "" : "same oak counter, bottle at her right hand, her cream sweater, low warm sun from the window",
-          actingTask: i === n - 1 ? [] : [{ characterId: "c1", direction: "start the day without a fuss", motive: "she wants a calm morning", goal: "get the bottle open before the light changes", obstacle: "she is still half asleep", tactic: "checks the label, then the cap, and steadies the bottle with both hands" }],
-          foley: i === 1 ? [{ atSec: 1.2, sound: "liquid pours into the ceramic mug, then a soft clink" }] : [],
+          actingTask: i === n - 1 ? [] : ["c1 | start the day without a fuss | she wants a calm morning | get the bottle open before the light changes | she is still half asleep | checks the label, then the cap, and steadies the bottle with both hands"],
+          foley: i === 1 ? ["1.2 | liquid pours into the ceramic mug, then a soft clink"] : [],
         })),
       };
     }

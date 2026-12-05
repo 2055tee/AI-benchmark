@@ -35,6 +35,50 @@ export function snapFov(raw: unknown): string {
 
 // ------------------------------------------------------------------ step 1: director's script
 
+/** One shot of the stored script (what the rest of the code reads). */
+export const directorShotSchema = z.object({
+  id: s(),
+  beat: z.enum(BEATS),
+  /** length of the clip the video model generates (whole seconds, inside the model's clip range) */
+  durationSec: z.number(),
+  /** how long the shot stays on screen in the edit: the director's choice, any length up to the clip */
+  screenSec: z.number(),
+  /** where in the generated clip the part kept on screen starts (seconds) */
+  editIn: z.number(),
+  /** how long the shot's action really takes at natural speed; screenSec may never be shorter */
+  actionSec: z.number(),
+  locationId: s(),
+  characterIds: z.array(z.string()),
+  propIds: z.array(z.string()),
+  productVisible: z.boolean(),
+  action: s(),
+  /** the exact physical acting the camera sees, per person ("" when nobody is in shot) */
+  performance: z.string(),
+  /** where every person and the product are IN THE FLOOR PLAN, and where the camera stands and faces */
+  blocking: s(),
+  /** lens is a field of view in degrees (8 to 107); older scripts said "35mm" and are snapped */
+  camera: z.object({ angle: s(), lens: z.preprocess(snapFov, z.enum(FOV_LABELS)), framing: s(), movement: s() }),
+  lighting: s(),
+  sound: s(),
+  startState: s(),
+  endState: s(),
+  cutToNext: z.enum(CUTS),
+  cutNote: z.string(),
+  // ---- added 2026-12-05: every field has a default so scripts stored before it still parse
+  /** which storyboard beats (ids in storyboardBeats) this shot covers */
+  storyboardBeatIds: z.array(z.string()).default([]),
+  /** the set pieces visible in this shot, named as in the location's layout, with the product's exact position */
+  inFrame: z.string().default(""),
+  /** the exact look of the product in this shot, in positive words */
+  productLook: z.string().default(""),
+  /** what is identical on both sides of the cut into the next shot ("" for the last shot) */
+  cutBridge: z.string().default(""),
+  /** one acting task per person in frame (direction, motive, goal, obstacle, tactic) */
+  actingTask: z.array(z.object({ characterId: s(), direction: s(), motive: s(), goal: s(), obstacle: s(), tactic: s() })).default([]),
+  /** timed sounds of handling and eating: atSec is seconds from the start of THIS shot's action */
+  foley: z.array(z.object({ atSec: z.number(), sound: s() })).default([]),
+});
+
 export const directorScriptSchema = z.object({
   title: s(),
   logline: s(),
@@ -58,54 +102,49 @@ export const directorScriptSchema = z.object({
   /** layout: the fixed floor plan of the set; lighting: the fixed light of the place (every shot there keeps it) */
   locations: z.array(z.object({ id: s(), name: s(), description: s(), timeOfDay: s(), layout: s(), lighting: s() })).min(1),
   props: z.array(z.object({ id: s(), name: s(), description: s(), hero: z.boolean() })),
-  shots: z
-    .array(
-      z.object({
-        id: s(),
-        beat: z.enum(BEATS),
-        /** length of the clip the video model generates (whole seconds, inside the model's clip range) */
-        durationSec: z.number(),
-        /** how long the shot stays on screen in the edit: the director's choice, any length up to the clip */
-        screenSec: z.number(),
-        /** where in the generated clip the part kept on screen starts (seconds) */
-        editIn: z.number(),
-        /** how long the shot's action really takes at natural speed; screenSec may never be shorter */
-        actionSec: z.number(),
-        locationId: s(),
-        characterIds: z.array(z.string()),
-        propIds: z.array(z.string()),
-        productVisible: z.boolean(),
-        action: s(),
-        /** the exact physical acting the camera sees, per person ("" when nobody is in shot) */
-        performance: z.string(),
-        /** where every person and the product are IN THE FLOOR PLAN, and where the camera stands and faces */
-        blocking: s(),
-        /** lens is a field of view in degrees (8 to 107); older scripts said "35mm" and are snapped */
-        camera: z.object({ angle: s(), lens: z.preprocess(snapFov, z.enum(FOV_LABELS)), framing: s(), movement: s() }),
-        lighting: s(),
-        sound: s(),
-        startState: s(),
-        endState: s(),
-        cutToNext: z.enum(CUTS),
-        cutNote: z.string(),
-        // ---- added 2026-12-05: every field has a default so scripts stored before it still parse
-        /** which storyboard beats (ids in storyboardBeats) this shot covers */
-        storyboardBeatIds: z.array(z.string()).default([]),
-        /** the set pieces visible in this shot, named as in the location's layout, with the product's exact position */
-        inFrame: z.string().default(""),
-        /** the exact look of the product in this shot, in positive words */
-        productLook: z.string().default(""),
-        /** what is identical on both sides of the cut into the next shot ("" for the last shot) */
-        cutBridge: z.string().default(""),
-        /** one acting task per person in frame (direction, motive, goal, obstacle, tactic) */
-        actingTask: z.array(z.object({ characterId: s(), direction: s(), motive: s(), goal: s(), obstacle: s(), tactic: s() })).default([]),
-        /** timed sounds of handling and eating: atSec is seconds from the start of THIS shot's action */
-        foley: z.array(z.object({ atSec: z.number(), sound: s() })).default([]),
-      }),
-    )
-    .min(1),
+  shots: z.array(directorShotSchema).min(1),
 });
 export type DirectorScript = z.infer<typeof directorScriptSchema>;
+
+// ------------------------------------------------------------------ what Claude is asked for (a smaller schema)
+
+/**
+ * Claude turns the JSON schema into a grammar and refuses one that is too big, so the schema sent to Claude is
+ * smaller than the stored script: nested object lists are lists of "a | b | c" strings, and the enums are plain
+ * strings. normalizeScript() (script.ts) turns this back into the stored shape and snaps every string to the
+ * nearest allowed value; directorScriptSchema then validates the result.
+ *   storyboardBeats  "b1 | text"
+ *   actingTask       "characterId | direction | motive | goal | obstacle | tactic"
+ *   foley            "atSec | sound"
+ */
+export const directorWireShotSchema = directorShotSchema.extend({
+  beat: z.string(),
+  cutToNext: z.string(),
+  camera: z.object({ angle: s(), lens: z.string(), framing: s(), movement: s() }),
+  storyboardBeatIds: z.array(z.string()),
+  inFrame: z.string(),
+  productLook: z.string(),
+  cutBridge: z.string(),
+  actingTask: z.array(z.string()),
+  foley: z.array(z.string()),
+});
+export const directorWireSchema = directorScriptSchema.extend({
+  grade: z.string(),
+  storyboardBeats: z.array(z.string()),
+  shots: z.array(directorWireShotSchema).min(1),
+});
+export type DirectorWire = z.infer<typeof directorWireSchema>;
+
+/**
+ * Still too big for one request (about 3,300 characters against a limit near 3,100), so the director is asked twice:
+ * call 1 writes the plan (everything but the shots), call 2 writes the shots from that plan. They are merged before
+ * normalizeScript().
+ */
+export const directorPlanWireSchema = directorWireSchema.omit({ shots: true });
+export const directorShotsWireSchema = z.object({ shots: z.array(directorWireShotSchema).min(1) });
+export type DirectorPlanWire = z.infer<typeof directorPlanWireSchema>;
+export type DirectorShotsWire = z.infer<typeof directorShotsWireSchema>;
+
 export type ScriptShot = DirectorScript["shots"][number];
 export type ScriptCharacter = DirectorScript["characters"][number];
 
