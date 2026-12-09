@@ -283,7 +283,14 @@ export abstract class BaseAdapter implements ProviderAdapter {
       }
       throw new SchemaError(`Schema validation failed after repair retry: ${lastIssue}`, lastRaw);
     } catch (err) {
-      this.record({ ctx: req.ctx, model, op: `structured:${req.schemaName}`, request: req.prompt.slice(0, 400), response: lastRaw.slice(0, 400), tokensIn, tokensOut, costUsd: this.estimateCost("text", { tokensIn, tokensOut }), latencyMs: Date.now() - t0, error: String((err as Error)?.message ?? err) }, mock);
+      // a call can fail after the vendor billed it (Claude at max_tokens): count those tokens too
+      if (err instanceof ProviderError) {
+        tokensIn += err.tokensIn ?? 0;
+        tokensOut += err.tokensOut ?? 0;
+      }
+      const costUsd = this.estimateCost("text", { tokensIn, tokensOut });
+      if (err instanceof ProviderError) err.costUsd = costUsd;
+      this.record({ ctx: req.ctx, model, op: `structured:${req.schemaName}`, request: req.prompt.slice(0, 400), response: lastRaw.slice(0, 400), tokensIn, tokensOut, costUsd, latencyMs: Date.now() - t0, error: String((err as Error)?.message ?? err) }, mock);
       throw err;
     }
   }

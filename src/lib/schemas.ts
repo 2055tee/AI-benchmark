@@ -22,16 +22,18 @@ export const endCardSchema = z
     enabled: z.boolean().default(false),
     logo: assetImage.nullable().default(null),
     text: z.string().trim().max(80).default(""),
+    logoOnly: z.boolean().default(false),
     background: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#ffffff"),
   })
-  .default({ enabled: false, logo: null, text: "", background: "#ffffff" });
+  .default({ enabled: false, logo: null, text: "", logoOnly: false, background: "#ffffff" });
 
 export const briefSchema = z.object({
   name: z.string().trim().min(1).max(120),
   product: z.string().trim().min(1).max(400),
   audience: z.string().trim().min(1).max(400),
   tone: z.string().trim().max(200).default(""),
-  durationSec: z.coerce.number().int().min(4).max(60).default(12),
+  // whole or half seconds (e.g. 17.5 = a 15 s ad plus the 2.5 s end card)
+  durationSec: z.coerce.number().min(4).max(60).refine((v) => Number.isInteger(v * 2), "Use whole or half seconds").default(12),
   aspectRatio: z.enum(["16:9", "9:16", "1:1"]).default("16:9"),
   brandNotes: z.string().trim().max(1000).default(""),
   direction: directionSchema.default({ story: "", hero: "", setting: "", storyboard: "", lighting: "", camera: "" }),

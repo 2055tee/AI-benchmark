@@ -1,12 +1,17 @@
-import type { Vendor } from "@/config/models";
 import type { Brief } from "@/lib/pipeline/types";
 import type { DirectorScript, ScriptCharacter, ScriptShot } from "./schemas";
 import type { DirectorStyle } from "./types";
-import { MAX_SHOTS, adBudget, takeWindows } from "./script";
+import { ACTION_MARGIN, MAX_SHOTS, PACKSHOT_SEC, END_CARD_SEC, STEP_MIN_SEC, HANDOFF_MIN_SEC, adBudget, clipWords } from "./script";
+
+/** What is added after the director's shots, for the length line: "(the brief is 15 s; ... are added after your shots)". */
+function afterShots(b: Brief): string {
+  const parts = [b.packshot ? `a ${PACKSHOT_SEC} s closing product shot` : "", b.endCard?.enabled ? `a ${END_CARD_SEC} s logo end card` : ""].filter(Boolean);
+  return parts.length ? ` (the brief is ${b.durationSec} s, and ${parts.join(" and ")} ${parts.length > 1 ? "are" : "is"} added after your shots)` : "";
+}
 
 /**
- * Prompt text of the Director pipeline. Every vendor gets the same text for the same inputs; the only
- * vendor-aware text is the shot breakdown (step 4), whose job is to write for the chosen video model.
+ * Prompt text of the Director pipeline. Every vendor gets the same text for the same inputs. The video prompt
+ * itself is written by code (assemble.ts), in the user's 7-part frame.
  */
 
 export const DIRECTOR_SYSTEM =
@@ -52,8 +57,8 @@ export interface UploadSummary {
 
 // What the director returns. Claude's schema is small (see directorWireSchema), so lists of objects are lists of
 // "a | b | c" strings, and the allowed values of the enums are named here instead of in the schema.
-const PLAN_FIELDS = `title, logline, tagline (short end line), grade ("warm" | "cool" | "punchy" | "soft" | "neutral"), story {hook, build, payoff, close}, storyboardBeats ["b1 | text", "b2 | text", ...], product {name, description, packaging, keyFeatures}, characters [{id, name, role, appearance, wardrobe, keyFeatures}], locations [{id, name, description, timeOfDay, layout, lighting}], props [{id, name, description, hero}]`;
-const SHOT_FIELDS = `shots [{id, beat ("hook" | "build" | "payoff" | "close"), durationSec, screenSec, editIn, actionSec, locationId, characterIds, propIds, productVisible, action, performance, blocking, camera {angle, lens (a number of degrees: 8, 12, 18, 29, 47, 63, 84 or 107), framing, movement}, lighting, sound, startState, endState, cutToNext ("cut_on_action" | "match_cut" | "insert" | "whip_pan" | "dissolve" | "hard_cut" | "none"), cutNote, storyboardBeatIds ["b1", ...], inFrame, productLook, cutBridge, actingTask ["characterId | direction | motive | goal | obstacle | tactic", ...], foley ["atSec | sound", ...]}]`;
+const PLAN_FIELDS = `title, logline, tagline (short end line), grade ("warm" | "cool" | "punchy" | "soft" | "neutral"), story {hook, build, payoff, close}, storyboardBeats ["b1 | text", "b2 | text", ...], product {name, description, packaging, keyFeatures}, characters [{id, name, role, appearance, wardrobe, keyFeatures}], locations [{id, name, description, timeOfDay, layout, lighting, spots ["id | name | what the camera sees there", ...]}], props [{id, name, description, hero}], avoid ["short thing the video must never show", ...]`;
+const SHOT_FIELDS = `shots [{id, beat ("hook" | "build" | "payoff" | "close"), durationSec, screenSec, editIn, actionSec, actionSteps ["sec | what happens", ...], locationId, spotId, characterIds, propIds, productVisible, action, blocking, camera {angle, lens (a number of degrees: 8, 12, 18, 29, 47, 63, 84 or 107), framing, movement}, lighting, sound, startState, endState, cutToNext ("cut_on_action" | "match_cut" | "insert" | "whip_pan" | "dissolve" | "hard_cut" | "none"), cutNote, storyboardBeatIds ["b1", ...], foley ["atSec | sound", ...]}]`;
 
 /**
  * "all": one answer with everything (tests, and the shape of the whole task).
@@ -94,7 +99,8 @@ REALISM (non-negotiable unless the brief is explicitly surreal)
 
 STORY
 - Give it a clear arc: hook (stops the scroll in the first seconds) -> build (the moment or problem) -> payoff (the product solves it or makes the moment) -> close (the product hero shot).
-- The same characters carry the story through every shot. Keep the cast small: 0 to 3 people.
+- The same characters carry the story through every shot.
+- CAST: every person who appears on screen, other than a passer-by in the far background, is a character in "characters", however many there are (friends at a table, a shop owner, a rider): each one gets a reference image, and the video model invents anyone who has none, so a person written only into a set description comes out different in every take or not at all. In every shot "characterIds" lists every character visible in it, even sitting in the background.
 
 STORYBOARD FIDELITY
 - When the client gives a storyboard, first split it into numbered beats in "storyboardBeats", one string per beat written "id | text" (e.g. "b1 | A boy and a girl run into the store"; ids b1, b2, ...; one beat is one event the client wrote, in the client's order, in the client's own words; no "|" inside the text). Every beat appears on screen, in order, and each shot lists the beat ids it covers in "storyboardBeatIds" (a list such as ["b1", "b2"]). When the client gives no storyboard, "storyboardBeats" and every "storyboardBeatIds" are [].
@@ -104,7 +110,8 @@ STORYBOARD FIDELITY
 PACING (you are the editor too)
 - Match the tempo to the tone and the product. Energetic, sporty briefs: quick cuts (often 1-2 s on screen), fast real-time action, dynamic camera (tracking, handheld, whip). Calm, premium or emotional briefs: longer holds (3-6 s) and slower moves. Mix lengths for rhythm: a run of quick cuts, then a held hero shot.
 - QUALITY OVER QUANTITY: one or two strong shots that play out fully beat three or four rushed ones. Viewers need time to take in each moment. If the story does not fit the length, shorten the beats the client did not write and simplify actions; every beat plays at its natural speed.
-- REAL-TIME ACTIONS: for every shot set actionSec = how long its action really takes at natural speed in real life (people walking in and spotting something ~2 s; two people grabbing for the same item, a short tug-of-war and one winning ~4-5 s; tearing a croissant and the filling stretching ~2-3 s; a bite, chew and reaction ~3 s). screenSec is at least actionSec.
+- REAL-TIME ACTIONS: time every shot by acting it out. The reactions are steps too (he is surprised, then grins; she breathes out in relief): write them as what the camera sees. In "actionSteps" list EVERY physical action of the shot in order, one string per action written "sec | what happens" (e.g. "1.5 | she pulls the fridge door open and the cold mist rolls over her face"), where sec is how long that action really takes when a real person does it at natural speed. Picture it with a stopwatch: a person turns, looks, reaches, grips, lifts; acting needs a beat for the reaction to show (surprise, a grin, relief). Each step takes at least ${STEP_MIN_SEC} s, and anything passing from one person to another (offer, the other reacts, takes it) at least ${HANDOFF_MIN_SEC} s. Typical: walking in and spotting something ~2 s; opening a fridge door ~1 s; two people grabbing for the same item and one winning ~4-5 s; a bite, chew and reaction ~3 s. actionSec = the sum of the steps and covers EVERYTHING the action text describes: an action that is not in the steps does not fit in the shot. The code adds the steps up itself and uses that sum, so a step written too short only hides a shot that will be cut off. Video models play actions slower than real life, so screenSec is at least ${ACTION_MARGIN} x actionSec (a 3 s bite gets about 3.6 s on screen): the action fills about 80% of the shot and its end is never cut off.
+- WHAT FITS: before writing the shots, add up the actions you want (each x ${ACTION_MARGIN}) and compare with the length below. If they do not fit, drop or simplify the beats you added yourself; never rush a beat to make it fit.
 - Give the story's core moment (the conflict, the payoff) the most screen time.
 - Every shot must PLAY: it ends only after its action has landed and the viewer has read it. Every shot ends after its own action has landed, except a cut on action that the next shot completes. Quick flash cuts (under 1 s) are only for pure energy inserts with no story in them.
 - Plan a little slack: video models are slower than your timestamps, and the editor will trim each clip after watching it.
@@ -114,40 +121,26 @@ PACING (you are the editor too)
 
 SHOTS
 - screenSec: how long the shot stays on screen in the edit (any length from 0.5 s; your call).
-- HARD LENGTH LIMIT: the screenSec of all shots add up to between ${adBudget(b).min} and ${adBudget(b).max} seconds, and the sum stays at or under ${adBudget(b).max} s${b.endCard?.enabled ? ` (the brief is ${b.durationSec} s and a ${b.durationSec - adBudget(b).max} s logo end card is added after your shots)` : ""}; up to 2 s shorter is fine. Check the sum before you answer.
+- HARD LENGTH LIMIT: the screenSec of all shots add up to between ${adBudget(b).min} and ${adBudget(b).max} seconds, and the sum stays at or under ${adBudget(b).max} s${afterShots(b)}; up to 2 s shorter is fine. Check the sum before you answer.${b.packshot ? `\n- CLOSING PRODUCT SHOT: after your last shot the editor adds a ${PACKSHOT_SEC} s product shot made from the client's real product photo (a slow push-in on the product). Do not end on a static product packshot yourself: let your last shot lead into it (the product in use, a reaction, or the product being set down or picked up).` : ""}
 - durationSec: the clip the video model generates, a whole number of seconds from ${range.min} to ${range.max}, at least editIn + screenSec. Use the SHORTEST clip that fits: you pay for every generated second, so do not pad (editIn of about 0.5-1 s is enough lead-in).
 - editIn: the second in the generated clip where the part kept on screen starts. Time the action so the moment you want falls inside editIn .. editIn + screenSec (e.g. a 1 s shot of a foot strike: durationSec ${range.min}, the strike at 1.5 s, editIn 1.0, screenSec 1.0).
-- BE SUPER SPECIFIC, like a shot list for a real crew: nothing generic, nothing the crew would have to guess.
-- "action" is what happens during the generated clip, in time order with timestamps: who moves where (frame left/right, foreground/background), what each hand holds and does, where each person looks.
-- "performance" is the gaze and the gestures of every person in the shot, written as what the camera can SEE: where the eyes go and for how long, what the hands do, posture, breathing and the timing of each. Good: "Tan's eyes stay on the empty hook for a beat, slide to Mint, his hand drops to his side, he exhales through his nose and gives a small half-laugh". The feeling comes from the person's acting task (see ACTING). Keep it natural and readable. "" only when no person is in shot.
-- Shoot emotional beats close enough to read the face (medium close-up or closer), and give them time to land.
-- Name concrete, real things: materials, colours, textures, the exact state of the product (sealed pack, lid open, croissant torn in half, one bite taken) in every shot.
-- lighting: source, direction, quality and colour temperature (e.g. "cool overhead fluorescent tubes, soft, 5000K, with warm daylight from the glass doors behind frame left").
-- camera: angle, lens as a field of view in degrees (one of 8, 12, 18, 29, 47, 63, 84, 107), framing, and one continuous camera path with no cuts: the start framing, the move with its speed in km/h, the end framing (e.g. "static", "handheld push-in at 3 km/h from medium shot to close-up", "tracking right at 6 km/h"). Every move follows an action or a gaze.
-- startState is what the frame looks like on the clip's first frame; endState is the last frame. Positions, hands, what each person holds, where they look.
-- Continuity: the next shot's startState continues this shot's endState (same wardrobe, same props in the same hands, same side of frame, same light), unless the cut is a dissolve to a new time or place.
-- sound: ambient sound and sound effects only; the ad plays without dialogue, voice-over or music.
+- WRITE SHORT AND CONCRETE: every field below is read by image and video models, which drop what does not fit. Concrete, visible facts in few words; the word limits are hard limits.
+- "action" (at most 60 words): what happens in the clip, in time order with timestamps in seconds of the clip (e.g. "1.0-2.5 s: ..."), following your actionSteps; no timestamped part is shorter than 1.5 s (group quick actions into one part). The action that matters happens inside editIn .. editIn + screenSec, the part that is shown.
+- Emotional beats are shot close enough to read the face (medium close-up or closer) and get time to land.
+- lighting (at most 25 words): source, direction, quality, colour temperature (e.g. "low warm sun from frame left, 4000 K, soft fill from the white wall").
+- camera: angle (at most 8 words); lens as a field of view in degrees (one of 8, 12, 18, 29, 47, 63, 84, 107); framing (at most 12 words, e.g. "medium two-shot, waist up"); movement in at most 15 words, one continuous camera path with no cuts and its speed (e.g. "static", "handheld push-in at 3 km/h to a close-up"). Every move follows an action or a gaze.
+- startState and endState (at most 40 words each): the first and last frame: who is where (frame left/right), what each hand holds, the product's state.
+- Continuity: the next shot's startState continues this shot's endState (same wardrobe, same props in the same hands, same side of frame), unless the cut is a dissolve to a new time or place.
+- sound (at most 15 words): the ambient sound of the place. The ad has no dialogue, voice-over or music.
 - On-screen text is limited to the product's own label.
 
 SET, BLOCKING AND CONTINUITY (plan the shoot like a real production, before any shot)
-- For every location write a floor plan (layout) that never changes: where the entrance is, where every set piece the story uses stands (which wall, how far in, its exact form and size: e.g. "a tall white five-tier bakery rack against the right wall, 3 m inside the door; the last Bow pack sits alone on the third tier at chest height"), the counter, fridges, windows, and the clear floor space where the action happens. Name each set piece once and keep calling it the same thing.
-- For every location write its lighting once (sources, direction, colour); every shot in that place keeps it.
-- blocking (every shot): where each person and the product are IN THE FLOOR PLAN (e.g. "Ploy and Nat stand side by side in front of the bakery rack, facing it, Ploy on the door side"), and where the camera stands and faces (e.g. "camera behind the rack's third tier, looking out at their faces through the gap"). Consecutive shots in one place must agree: people do not jump to another spot between cuts unless the action moves them there.
-- A set piece stays what it is: a shelf stays that shelf in every shot.
-- Continuity notes: in startState and endState write the exact state and position of the product and every prop (sealed or open, in whose hand, on which tier) so the next shot picks it up exactly.
-- inFrame (every shot): the set pieces visible in that shot, named exactly as in the location's layout, with the product's exact tier or position (e.g. "the tall white bakery rack's third tier at chest height, the last pack alone on it"). A close-up shows the same set piece from nearer.
-- productLook (every shot where the product is visible; "" otherwise): the product's keyFeatures and packaging copied in full, in positive words, as seen in that shot (state of the pack, what is in whose hand).
-- cutBridge (every shot except the last, "" for the last): the set piece, product state and hand and body positions that are identical on both sides of the cut into the next shot.
-
-ACTING
-- actingTask (one string for every person in frame; [] when nobody is), written "characterId | direction | motive | goal | obstacle | tactic": six parts separated by " | ", with no "|" inside a part (e.g. "c1 | keep it painless | for her mother | send him off strong | the real feeling pressing up | packs the socks and steals a look at him, snapping back when he looks up"). direction is the one unspoken direction the whole scene plays towards (shared by everyone in it, and separate from the ad's purpose); motive is why this person pushes that direction; goal is their personal fight in the scene; obstacle is what presses against the direction; tactic is what they DO to the other person or the object, with the eye-work as the action ("checks both of her eyes for a spark of trust", "steals a look at the pack and snaps back before he turns"). Silent people and listeners get a task too.
-- Characters play the task, and the audience reads the feeling from the task. "performance" holds gaze and gestures only.
-
-FOLEY
-- foley (every shot with eating or handling of the product or a prop; [] otherwise): a list of strings written "atSec | sound", where atSec is seconds from the start of that shot's action and sound is one specific sound, e.g. "2.1 | crisp snap of the chocolate shell, then flaky crackle". Every bite, tear, pour, unwrap, grab and set-down of the product gets an entry.
-
-WRITING
-- Write every field as what is visible: what is in frame, what the camera does, what the hands and eyes do.
+- For every location write a floor plan (layout, at most 100 words) that never changes: where each set piece the story uses stands, in plain positions (left wall, behind the counter, on the pavement in front), and the clear space where the action happens. Name each set piece once and keep calling it the same thing. The location's lighting is written once (at most 40 words); every shot there keeps it.
+- SPOTS: in every location, "spots" lists the places inside it where the camera works, one per set piece the action happens at, written "id | name | what the camera sees there" (e.g. "fridge | the glass-door drinks fridge | medium view from the pavement facing the fridge, the shop counter at back left"; ids are short lowercase words). Each one gets its own reference picture, so the closer shots have a view of that part of the set. 1 to 4 spots per location.
+- spotId (every shot): the spot where that shot is filmed. One video take is filmed at ONE spot: when the action moves from one spot to another (from the fridge to the table), end the shot and start the next one at the new spot with a cut; never walk the camera from one spot to another inside a shot.
+- blocking (every shot, at most 40 words): where each person and the product are in the floor plan, and where the camera stands and faces. Consecutive shots in one place agree: people do not jump to another place between cuts unless the action moves them there.
+- foley (at most 3 per shot; [] when there is nothing to hear): "atSec | sound", atSec from the start of that shot's action, one specific sound (e.g. "1.2 | the cap pops off with a sharp hiss").
+- avoid (at most 5, each at most 10 words): concrete things the video must never show, taken from the brief's own rules (e.g. "a bottle held by the neck"). [] when the brief has none.
 
 FILM GRAMMAR (this is what makes cuts feel smooth)
 - Screen direction: someone moving left-to-right keeps moving left-to-right across cuts, unless we see them turn.
@@ -201,9 +194,17 @@ ${styleLine(style)}`;
 
 export function locationRefPrompt(l: DirectorScript["locations"][number], style: DirectorStyle): string {
   return `Location reference plate for an ad shoot: ${l.name}.
-${l.description}
-Time of day: ${l.timeOfDay}.${l.layout ? `\nFloor plan (exact, this is the set every shot is filmed in): ${l.layout}` : ""}${l.lighting ? `\nLighting: ${l.lighting}` : ""}
+${clipWords(l.description, 60)}
+Time of day: ${clipWords(l.timeOfDay, 15)}.${l.layout ? `\nFloor plan (this is the set every shot is filmed in): ${clipWords(l.layout, 110)}` : ""}${l.lighting ? `\nLighting: ${clipWords(l.lighting, 40)}` : ""}
 A wide establishing view of the empty location at eye level that clearly shows the set pieces of the floor plan where the action happens, each in its planned place and form. No people, no text.
+${styleLine(style)}`;
+}
+
+/** A closer view of one spot of a location, made from the wide location plate so the set stays the same. */
+export function spotRefPrompt(l: DirectorScript["locations"][number], spot: { name: string; view: string }, style: DirectorStyle): string {
+  return `Location reference, close view for an ad shoot: ${spot.name} in ${l.name}.
+The attached image is the wide view of this same place: keep everything exactly as it is there (the same set pieces, their model, size, number of doors, colours, materials, branding and position, the same light and time of day) and show it from closer: ${spot.view}.
+Eye level, the empty set where the action happens. No people, no text.
 ${styleLine(style)}`;
 }
 
@@ -240,7 +241,7 @@ ${spec}
 CHECKLIST
 ${items.map((t, i) => `${i + 1}. ${t}`).join("\n")}
 
-For every checklist item, in the same order, answer ok (true or false) with a short note on what you see. Judge facts only: colours, counts, who and what is present, framing, light, style. Do not judge taste or beauty. Small differences that a viewer would not notice are ok.
+For every checklist item, in the same order, answer ok (true or false) with a short note on what you see. Judge only the checklist, facts only: who and what is present, counts, framing, style. Do not judge taste or beauty. Small differences that a viewer would not notice are ok.
 Then write fix: if any item is false, concrete instructions for the image model to fix it on the next try (what to change, not what is right); otherwise an empty string.
 Return JSON: items [{item, ok, note}] (one per checklist item, item = the checklist text) and fix.`;
 }
@@ -254,56 +255,85 @@ ${spec}
 CHECKLIST
 ${items.map((t, i) => `${i + 1}. ${t}`).join("\n")}
 
-Choose the attempt that matches the plan better: first the number of checklist items it gets right, then how serious its mistakes are (wrong person or product is worse than a small lighting difference), then overall quality.
+Choose the attempt that matches the plan better: first the product (items starting "PRODUCT:"): an attempt whose product matches the references beats one whose product is wrong, whatever else; then the number of checklist items it gets right, then how serious its mistakes are (a wrong person is worse than a small lighting difference), then overall quality.
 Return JSON: better ("A" or "B") and reason (one sentence).`;
 }
 
-// ------------------------------------------------------------------ step 4: shot breakdown
+// ------------------------------------------------------------------ step 5: the storyboard (replaces per-shot keyframes)
 
-const VIDEO_TIPS: Partial<Record<Vendor, string>> = {
-  bytedance:
-    "Seedance refuses any input image that shows a realistic person and receives only the keyframe, so the text carries the people, the product and the set: code adds those blocks (identity, floor plan, light) around your text, so write the motion in time order along one continuous camera path, no cuts inside a take.",
-  gemini:
-    "Gemini Omni starts the clip from the keyframe and also sees the reference images. Keep the text on motion in time order along one continuous camera path, no cuts inside a take, plus ambient sound; the keyframe already shows what the shot looks like.",
-};
+/** How a storyboard panel is drawn: a sketch, so the video model takes only staging and framing from it, never the look. */
+export const SKETCH_STYLE =
+  "Drawn as a classic film storyboard: loose grey marker and pencil sketch on white paper, clean confident lines, simple grey shading only to show where the light comes from. No colour, no photographic or painted rendering, no text or captions except the panel numbers.";
 
-export function breakdownPrompt(s: DirectorScript, sheets: Record<string, string>, videoVendor: Vendor, videoModel: string, style: DirectorStyle): string {
-  const cast = s.characters.map((c) => `- ${c.id} ${c.name}: ${sheets[c.id] ?? `${c.appearance}; wardrobe: ${c.wardrobe}`}`).join("\n") || "- (no people)";
-  return `Break the director's script below into per-shot prompts for the image and video models. The ad must feel like one continuous film.
-
-VIDEO MODEL: ${videoModel}. ${VIDEO_TIPS[videoVendor] ?? "Keep the videoPrompt short and focused on motion in time order along one continuous camera path, no cuts inside a take."}
-${styleLine(style)}
-
-CHARACTER SHEETS
-${cast}
-
-SCRIPT (JSON)
-${JSON.stringify({ story: s.story, product: s.product, characters: s.characters.map((c) => ({ id: c.id, name: c.name })), locations: s.locations, props: s.props, shots: s.shots }, null, 1)}
-
-For every shot, in order, write:
-- keyframePrompt: the shot's FIRST frame as one still image (its startState): who is where and what they hold, the location, the framing, angle and lens, the light. 60-120 words. Reference images of the location, the people, the product and hero props are attached to the image model, so say "the woman from the reference", "the product from the reference" rather than inventing new looks.
-- videoPrompt: what happens during the generated clip (durationSec), starting from the keyframe: the action in time order with its pace (fast, explosive, snappy... or calm), the shot's gaze and gestures (the exact, natural acting), ending on the endState, one continuous camera path with no cuts, and the ambient sound. Only the part from editIn for screenSec seconds is shown, so make sure the key moment happens there. Real-time speed unless the script says slow motion. 40-90 words. No dialogue, no voice-over, no music, no on-screen text.
-- continuityIn: what must match the previous shot's last frame ("" for the first shot).
-- continuityOut: what the next shot must pick up ("" for the last shot).
-Return JSON: shots [{shotId, keyframePrompt, videoPrompt, continuityIn, continuityOut}], one per script shot, same ids and order.`;
+/**
+ * One panel's description, written by code from the script (the breakdown call that wrote it is gone, 2026-12-08):
+ * framing, the opening moment in a sentence, and the camera move as an arrow. About 40 words.
+ */
+export function panelLine(s: DirectorScript, shot: ScriptShot, k: number): string {
+  const loc = s.locations.find((l) => l.id === shot.locationId);
+  const move = /static|locked|still|none/i.test(shot.camera.movement) ? "" : ` Camera move as an arrow: ${clipWords(shot.camera.movement, 10)}.`;
+  return `Panel ${k} (${shot.id}, ${loc?.name ?? shot.locationId}): ${clipWords(shot.camera.framing, 12)}, ${clipWords(shot.camera.angle, 8)}. ${clipWords(shot.startState, 25)}${move}`;
 }
 
-/** The text sent to the image model for a keyframe. */
-export function keyframePrompt(base: string, shot: ScriptShot, continuityIn: string, style: DirectorStyle, loc?: { layout?: string; lighting?: string }): string {
-  return `${base}${loc?.layout ? `\nThe set (fixed floor plan, as in the location reference): ${loc.layout}` : ""}${shot.blocking ? `\nBlocking and camera position in that set: ${shot.blocking}` : ""}${loc?.lighting ? `\nLocation lighting: ${loc.lighting}` : ""}${shot.performance ? `\nActing (natural, not exaggerated): ${shot.performance}` : ""}
-Camera: ${shot.camera.framing}, ${shot.camera.angle}, ${shot.camera.lens}.
-Light: ${shot.lighting}.${continuityIn ? `\nContinuity from the previous shot: ${continuityIn}` : ""}
-${styleLine(style)} No text, captions or logos except the product's own label.`;
+/** The grid a storyboard of n panels is drawn in: square (rows = columns), so each panel has the video's shape. */
+export function boardGrid(n: number): { rows: number; cols: number } {
+  const k = n <= 1 ? 1 : n <= 4 ? 2 : 3;
+  return { rows: k, cols: k };
 }
 
-/** The text sent to the video model for a clip. */
-export function videoPrompt(base: string, shot: ScriptShot, continuityOut: string): string {
-  return `${base}${continuityOut ? `\nEnd the shot so that: ${continuityOut}` : ""}
-Sound: ${shot.sound}. ${/slow[ -]?mo/i.test(shot.action) ? "" : "Real-time speed, no slow motion. "}No dialogue, no voice-over, no music, no on-screen text.`;
+/**
+ * The image prompt for one storyboard sheet: every shot of the ad (up to 9) as numbered panels in reading order,
+ * in sketch style, with the people, product and places drawn after the attached references.
+ */
+export function storyboardSheetPrompt(s: DirectorScript, shots: ScriptShot[], first: number, aspectRatio: string, total: number): string {
+  const { rows, cols } = boardGrid(shots.length);
+  const blank = rows * cols - shots.length;
+  return `A storyboard sheet for a ${s.product.name} commercial: ${rows} rows x ${cols} columns of equal panels, each panel in the ${aspectRatio} frame shape, with thin black panel borders and even white gutters between panels. A small panel number in the top-left corner of each panel, numbered ${first} to ${first + shots.length - 1} in reading order (left to right, then top to bottom)${blank ? `; the last ${blank} panel${blank > 1 ? "s stay" : " stays"} empty white` : ""}.${total > shots.length ? ` This sheet is part of a ${total}-panel storyboard.` : ""}
+The panels tell the ad in order, one panel per shot, each showing the opening of its shot:
+${shots.map((sh, i) => panelLine(s, sh, first + i)).join("\n")}
+The same people, the same product and the same places in every panel, drawn after the reference images (same hair, build and wardrobe; the product's real shape and label layout; the same set layout). Keep each person's screen side and eye line consistent from panel to panel.
+${SKETCH_STYLE}`;
+}
+
+/** One storyboard panel drawn on its own (a human asked for a new one), in the same style as the sheet. */
+export function storyboardPanelPrompt(s: DirectorScript, shot: ScriptShot): string {
+  return `One storyboard panel for a ${s.product.name} commercial, filling the whole image (no border, no number), in the same drawing style as the attached storyboard sheet. It shows the opening of the shot:
+${panelLine(s, shot, 1).replace(/^Panel 1 /, "")}
+The people, product and place are drawn after the reference images.
+${SKETCH_STYLE}`;
 }
 
 export const fixLine = (fix: string) => `\n\nCORRECTIONS FROM THE DIRECTOR'S REVIEW OF THE LAST ATTEMPT (apply all of them):\n${fix}`;
-export const noteLine = (note: string) => `\n\nHUMAN REVIEWER'S NOTE ON THE LAST VERSION OF THIS SHOT (fix this):\n${note}`;
+/** A box on the frame in words: "the upper left of the frame (a small area)". */
+export function boxWhere(b: { x: number; y: number; w: number; h: number }): string {
+  const cx = b.x + b.w / 2;
+  const cy = b.y + b.h / 2;
+  const v = cy < 1 / 3 ? "upper" : cy > 2 / 3 ? "lower" : "middle";
+  const h = cx < 1 / 3 ? "left" : cx > 2 / 3 ? "right" : "centre";
+  const spot = v === "middle" && h === "centre" ? "the centre" : v === "middle" ? `the middle ${h}` : `the ${v} ${h === "centre" ? "centre" : h}`;
+  const area = b.w * b.h;
+  return `${spot} of the frame (${area < 0.04 ? "a small area" : area < 0.2 ? "a medium area" : "a large area"})`;
+}
+
+/** Where a reviewer's note points: "at 3.2 s of the clip, in the upper left of the frame (a small area)". */
+export function noteWhere(d: { clipTimeSec?: number; box?: { x: number; y: number; w: number; h: number } } = {}): string {
+  return [d.clipTimeSec != null ? `at ${d.clipTimeSec} s of the clip` : "", d.box ? `in ${boxWhere(d.box)}` : ""].filter(Boolean).join(", ");
+}
+
+export const noteLine = (note: string, d?: { clipTimeSec?: number; box?: { x: number; y: number; w: number; h: number } }) => {
+  const where = noteWhere(d);
+  return `\n\nHUMAN REVIEWER'S NOTE ON THE LAST VERSION OF THIS SHOT (fix this${where ? `; the problem was ${where}` : ""}):\n${note}`;
+};
+
+/** Every open note of one scene, for its one re-roll: a single note reads as before, several as a numbered list. */
+export function notesLine(notes: { text: string; detail?: { clipTimeSec?: number; box?: { x: number; y: number; w: number; h: number } } }[]): string {
+  if (notes.length === 1) return noteLine(notes[0].text, notes[0].detail);
+  const lines = notes.map((n, i) => {
+    const where = noteWhere(n.detail);
+    return `${i + 1}. ${n.text}${where ? ` (the problem was ${where})` : ""}`;
+  });
+  return `\n\nHUMAN REVIEWER'S NOTES ON THE LAST VERSION OF THIS SHOT (fix all of them):\n${lines.join("\n")}`;
+}
 
 // ------------------------------------------------------------------ step 8: edit (the editor watches the footage)
 
@@ -311,11 +341,11 @@ export function editPrompt(sh: ScriptShot, prev: ScriptShot | null, next: Script
   return `You are the editor. Images 1-${times.length} are frames of the generated clip for shot ${sh.id}, at these times (seconds): ${times.map((t) => t.toFixed(2)).join(", ")}. The clip is ${clipSec.toFixed(2)} s long.
 
 SHOT PLAN
-- Beat: ${sh.beat}. Planned action: ${sh.action}
+- Beat: ${sh.beat}. Planned action: ${clipWords(sh.action, 70)}
 - Planned on screen: about ${sh.screenSec} s (planned start ${sh.editIn} s), but the model's timing rarely matches the plan: decide from the frames.
 - The key action takes about ${sh.actionSec ?? sh.screenSec} s at natural speed: keep ALL of it, never a sped-up or chopped version.
-- Cut in from the previous shot: ${prev ? `${prev.cutToNext.replace(/_/g, " ")} (${prev.cutNote || "no note"}); previous shot ends on: ${prev.endState}` : "this is the first shot"}
-- Cut out to the next shot: ${next ? `${sh.cutToNext.replace(/_/g, " ")} (${sh.cutNote || "no note"}); next shot starts on: ${next.startState}` : "this is the last shot (hold it so the ad can end)"}
+- Cut in from the previous shot: ${prev ? `${prev.cutToNext.replace(/_/g, " ")} (${prev.cutNote || "no note"}); previous shot ends on: ${clipWords(prev.endState, 30)}` : "this is the first shot"}
+- Cut out to the next shot: ${next ? `${sh.cutToNext.replace(/_/g, " ")} (${sh.cutNote || "no note"}); next shot starts on: ${clipWords(next.startState, 30)}` : "this is the last shot (hold it so the ad can end)"}
 
 Choose the part (or parts) of the clip to keep:
 - Usually one continuous piece. You may keep up to 3 pieces in order when the take has its own internal cuts (the picture changes set-up) and a beat in between must go to respect the length: cut at those internal cuts or to skip a glitch, and keep every piece a whole action.
@@ -326,59 +356,80 @@ Choose the part (or parts) of the clip to keep:
 Return JSON: segments [{editIn (seconds from the clip start), screenSec (seconds kept)}] in time order, and reason (one sentence on what is kept and why it ends there).`;
 }
 
-// ------------------------------------------------------------------ scene mode: one continuous take
-
-/**
- * The LLM's only job for a take: the timed beats. Code adds the fixed blocks (set, people, product, light, sound,
- * acting tasks, foley) around them, word for word from the script (assemble.ts), so none of that is repeated here.
- */
-export function scenePrompt(sc: { id: string; durationSec: number }, shots: ScriptShot[], s: DirectorScript, videoVendor: Vendor, videoModel: string, style: DirectorStyle): string {
-  const loc = s.locations.find((l) => l.id === shots[0].locationId);
-  const win = takeWindows(shots);
-  const beatIds = new Set(shots.flatMap((x) => x.storyboardBeatIds ?? []));
-  const beats = (s.storyboardBeats ?? []).filter((b) => beatIds.has(b.id));
-  const people = [...new Set(shots.flatMap((x) => x.characterIds))].map((id) => s.characters.find((c) => c.id === id)).filter(Boolean).map((c) => `${c!.name} (${c!.role})`);
-  return `Write ONLY the timed beats of ONE continuous take of ${sc.durationSec} seconds for the video model ${videoModel}. The fixed blocks (set, people, product, light, sound) are added around your beats by code, so do not repeat them, but DO name every set piece by the exact name used in the FLOOR PLAN.
-
-VIDEO MODEL: ${videoModel}. ${VIDEO_TIPS[videoVendor] ?? ""}
-${styleLine(style)}
-
-FLOOR PLAN (fixed, every framing of this take is filmed in this same set): ${loc?.layout || loc?.name || shots[0].locationId}
-PEOPLE: ${people.join(", ") || "(no people)"}
-
-THE SHOTS OF THIS SCENE, IN ORDER (each has its window on the take's clock)
-${shots
-  .map(
-    (x, i) =>
-      `${i + 1}. ${x.id}, take time ${win[i].start}-${win[i].end} s (${x.actionSec ?? x.screenSec ?? x.durationSec} s at natural speed)${x.storyboardBeatIds?.length ? `, covers storyboard beat ${x.storyboardBeatIds.join(", ")}` : ""}: ${x.action} Camera: ${x.camera.framing}, ${x.camera.angle}, ${x.camera.lens}, ${x.camera.movement}.${x.inFrame ? ` In frame: ${x.inFrame}.` : ""}${x.productLook ? ` Product: ${x.productLook}` : ""}${x.blocking ? ` Blocking: ${x.blocking}.` : ""}${x.performance ? ` Gaze and gestures: ${x.performance}` : ""} Ends on: ${x.endState}${x.cutBridge ? ` Identical into the next framing: ${x.cutBridge}` : ""}`,
-  )
-  .join("\n")}
-
-STORYBOARD BEATS TO COVER, IN ORDER: ${beats.length ? beats.map((b) => `${b.id}: ${b.text}`).join(" | ") : "(none given)"}
-
-Rules
-1. One continuous take. Each change of framing is a camera move that flows from the previous framing: pan, tilt, push-in or rack focus, with the speed stated (e.g. "pushes in over 3 s").
-2. The set stays the same. In every beat, name the set piece in frame (inFrame) and where the product sits on it.
-3. When a person notices something, write their eyeline first, then let the camera follow their gaze to the object in the same move, ending with the person still in frame.
-4. Performance is written as what the person is doing to the other person or the object, with the eye-work as the action. Gaze and gestures only; the feeling comes from the task.
-5. Every beat ends with one line: what the frame holds (who is where, what is in whose hands).
-6. Cover every storyboard beat above, in order, each as its own beat. Start each line with its number and shot, e.g. "Beat 1 (s1), 0-2 s: ...", use the take times given for each shot, and let the last beat hold until the take ends.
-7. Everything positive: describe what is seen. Speeds in km/h, FOV in degrees.
-Return JSON: beats.`;
-}
-
 export function videoCheckPrompt(what: string, items: string[], times: number[], refs: string[]): string {
   return `Images 1-${times.length} are frames of ${what}, sampled at these times (seconds): ${times.map((t) => t.toFixed(1)).join(", ")}.${refsLine(refs, times.length + 1)}
 
 CHECKLIST (judge across ALL frames: one bad frame fails an item)
 ${items.map((t, i) => `${i + 1}. ${t}`).join("\n")}
 
-For every item, in the same order, answer ok (true or false) with a short note naming the time where it fails. Judge facts only, not taste. A person turned away or out of focus is fine; a different face, outfit or package is not.
+For every item, in the same order, answer ok (true or false) with a short note naming the time where it fails. Judge only the checklist, facts only, not taste; small differences a viewer would not notice are ok. A person turned away or out of focus is fine; a different face, outfit or package is not. Items starting "PRODUCT:" are strict: compare the product in the frames with the product reference photos (shape, proportions, colours, materials, logo and label); a product that changes design, colour or logo in any frame fails, even if it is small.
 Then write fix: if any item is false, concrete instructions for the video model to avoid it on the next try; otherwise an empty string.
 Return JSON: items [{item, ok, note}] and fix.`;
 }
 
 // ------------------------------------------------------------------ step 1b: the director fixes the timing of its own draft
+
+// ------------------------------------------------------------------ step 9: the director rewrites a scene that failed because of its script
+
+export interface SceneFixInput {
+  sceneId: string;
+  logline: string;
+  characters: { id: string; name: string; role: string }[];
+  shots: { id: string; screenSec: number; framing: string; people: string[]; startState: string; endState: string; steps: { sec: number; what: string }[] }[];
+  /** how the shot before the scene ends, and how the one after it starts (for continuity) */
+  before?: { id: string; endState: string };
+  after?: { id: string; startState: string };
+  /** the reviewer's open notes on the scene, numbered 1.. */
+  notes: { text: string; where: string }[];
+  /** the video check's failed items for the scene's current take */
+  failed: string[];
+  /** the reviewer's own words for this rewrite ("" when none) */
+  ask: string;
+}
+
+/** One short call: new steps (and people) for the shots of one scene. Its answer goes straight into the run's script edits. */
+export function sceneFixPrompt(x: SceneFixInput): string {
+  const shots = x.shots
+    .map((sh) => {
+      const hold = Math.round((sh.screenSec / ACTION_MARGIN) * 10) / 10;
+      return [
+        `Shot ${sh.id}: ${sh.screenSec} s on screen; its steps add up to at most ${hold} s. Framing: ${clipWords(sh.framing, 12)}`,
+        `  People: ${sh.people.join(", ") || "nobody"}`,
+        `  Starts: ${clipWords(sh.startState, 40)}`,
+        `  Ends: ${clipWords(sh.endState, 40)}`,
+        `  Steps now:`,
+        ...sh.steps.map((s, i) => `  ${i + 1}. ${s.sec} | ${s.what}`),
+      ].join("\n");
+    })
+    .join("\n\n");
+  const around = [x.before ? `Before the scene, shot ${x.before.id} ends: ${clipWords(x.before.endState, 40)}` : "", x.after ? `After the scene, shot ${x.after.id} starts: ${clipWords(x.after.startState, 40)}` : ""].filter(Boolean).join("\n");
+  const notes = x.notes.length ? x.notes.map((n, i) => `${i + 1}. ${n.text}${n.where ? ` (${n.where})` : ""}`).join("\n") : "(none)";
+  return `A video take of scene ${x.sceneId} came out wrong, and the cause is in the script. Rewrite what happens in the scene so a video model can film it.
+
+THE AD: ${x.logline}
+
+PEOPLE (characterIds are these ids): ${x.characters.map((c) => `${c.id} ${c.name} (${clipWords(c.role, 8)})`).join("; ")}
+
+SCENE ${x.sceneId}
+${shots}
+${around ? `\n${around}\n` : ""}
+THE REVIEWER'S NOTES ON THE TAKE
+${notes}
+
+WHAT THE VIDEO CHECK FAILED
+${x.failed.length ? x.failed.map((f) => `- ${f}`).join("\n") : "(nothing recorded)"}
+${x.ask.trim() ? `\nTHE REVIEWER ASKS\n${x.ask.trim()}\n` : ""}
+RULES
+- Keep what the scene does in the story: who ends up with what, and where everyone is at the end, so the next shot still follows. Change only what the notes, the failed checks and the reviewer's request need.
+- Write for a video model: one object per hand; one simple hand action at a time; no finger-by-finger detail; every object used is visible from the start of the shot or is taken from a place the viewer sees. Nothing appears from nowhere.
+- Each step is "sec | what the camera sees", at most 25 words, at least 1 s; sec is the natural time it takes. A shot's steps add up to at most its limit above.
+- Name people by name. characterIds lists everyone in the shot.
+- Keep the shot ids; do not add or remove shots.
+- summary: at most 40 words for the reviewer: what you changed and why.
+- notesUsed: the numbers of the notes your new steps now cover. Notes about looks (caps, framing, colours) stay notes: leave them out.
+
+Reply with JSON: {"shots": [{"id": "${x.shots[0]?.id ?? "s1"}", "actionSteps": ["1.5 | ..."], "characterIds": ["${x.characters[0]?.id ?? "c1"}"]}], "summary": "...", "notesUsed": [1]}`;
+}
 
 export function revisePrompt(original: string, draft: unknown, issues: string[]): string {
   return `${original}

@@ -1,7 +1,6 @@
-import { BEATS, CUTS, GRADES, snapFov, type DirectorScript, type DirectorWire, type ScriptShot } from "./schemas";
-import type { DirectorStyle } from "./types";
+import { BEATS, CUTS, GRADES, snapFov, type DirectorScript, type DirectorWire, type LocationSpot, type ScriptShot } from "./schemas";
+import type { DirectorStyle, ShotEdit } from "./types";
 
-const MAX_CAST = 3;
 const MAX_HERO_PROPS = 2;
 
 // ------------------------------------------------------------------ the wire format: what Claude writes -> the stored script
@@ -60,6 +59,57 @@ export function parseFoley(x: unknown): Foley | null {
   return Number.isFinite(atSec) && atSec >= 0 && sound ? { atSec, sound } : null;
 }
 
+type Step = ScriptShot["actionSteps"][number];
+
+/** "sec | what happens" -> object ("1.5 s | she pulls the door open" is fine too). */
+export function parseStep(x: unknown): Step | null {
+  if (x && typeof x === "object") {
+    const o = x as Partial<Step>;
+    return Number(o.sec) > 0 && o.what?.trim() ? { sec: Number(o.sec), what: o.what.trim() } : null;
+  }
+  const [sec, ...rest] = parts(String(x ?? ""));
+  const n = parseFloat(sec ?? "");
+  const what = rest.join(" | ").trim();
+  return Number.isFinite(n) && n > 0 && what ? { sec: n, what } : null;
+}
+
+/**
+ * At most `max` words of a text: whole sentences while they fit, else its first `max` words. Keeps every prompt
+ * built from the script short (the user's rule, 2026-12-08: no prompt that overwhelms the model).
+ */
+export function clipWords(text: string | undefined | null, max: number): string {
+  const t = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!t) return "";
+  const count = (x: string) => (x ? x.split(" ").length : 0);
+  if (count(t) <= max) return t;
+  // whole sentences, else whole clauses (cut at , ; :), else words: never a half sentence ending on "as she"
+  const fit = (parts: string[]) => {
+    let out = "";
+    for (const p of parts) {
+      const next = out ? `${out} ${p}` : p;
+      if (count(next) > max) break;
+      out = next;
+    }
+    return out;
+  };
+  const sentences = fit(t.split(/(?<=[.!?])\s+/));
+  if (sentences) return sentences;
+  const clauses = fit(t.split(/(?<=[,;:])\s+/)).replace(/[,;:]$/, "");
+  if (count(clauses) >= max / 3) return clauses;
+  return t.split(" ").slice(0, max).join(" ");
+}
+
+/** "id | name | what the camera sees there" -> object. The id is a short lowercase word ("fridge"). */
+export function parseSpot(x: unknown): LocationSpot | null {
+  if (x && typeof x === "object") {
+    const o = x as Partial<LocationSpot>;
+    return o.id?.trim() && o.name?.trim() && o.view?.trim() ? { id: o.id.trim(), name: o.name.trim(), view: o.view.trim() } : null;
+  }
+  const [id, name, ...rest] = parts(String(x ?? ""));
+  const view = rest.join(" | ").trim();
+  return id && /^[\w.-]+$/.test(id) && name && view ? { id, name, view } : null;
+}
+
 /** Parses a list of entries, skips malformed ones (trimmed, never thrown) and reports each skipped entry in `warnings`. */
 function parseList<T>(list: unknown, one: (x: unknown) => T | null, where: string, warnings: string[]): T[] {
   if (!Array.isArray(list)) return [];
@@ -87,9 +137,11 @@ export function fromWire(w: DirectorWire | DirectorScript, warnings: string[] = 
       camera: { ...x.camera, lens: snapFov(x.camera?.lens) },
       actingTask: parseList(x.actingTask, parseActing, `shots[${i}].actingTask`, warnings),
       foley: parseList(x.foley, parseFoley, `shots[${i}].foley`, warnings),
+      actionSteps: parseList(x.actionSteps, parseStep, `shots[${i}].actionSteps`, warnings),
     };
   });
-  return { ...w, grade: snapTo(w.grade, GRADES, "neutral"), storyboardBeats: parseList(w.storyboardBeats, parseBeat, "storyboardBeats", warnings), shots } as unknown as DirectorScript;
+  const locations = (w.locations ?? []).map((l, i) => ({ ...l, spots: parseList((l as { spots?: unknown }).spots, parseSpot, `locations[${i}].spots`, warnings) }));
+  return { ...w, grade: snapTo(w.grade, GRADES, "neutral"), storyboardBeats: parseList(w.storyboardBeats, parseBeat, "storyboardBeats", warnings), locations, shots } as unknown as DirectorScript;
 }
 
 /** The inverse, for showing the director its own draft in the format it writes (the revision prompt). */
@@ -97,12 +149,44 @@ export function scriptToWire(s: DirectorScript) {
   return {
     ...s,
     storyboardBeats: (s.storyboardBeats ?? []).map((b) => `${b.id} | ${b.text}`),
-    shots: s.shots.map((sh) => ({
+    locations: s.locations.map((l) => ({ ...l, spots: (l.spots ?? []).map((x) => `${x.id} | ${x.name} | ${x.view}`) })),
+    avoid: s.avoid ?? [],
+    // the fields the director no longer writes stay out of what it is shown
+    shots: s.shots.map(({ performance: _p, inFrame: _i, productLook: _l, cutBridge: _c, actingTask: _a, ...sh }) => ({
       ...sh,
-      actingTask: (sh.actingTask ?? []).map((t) => [t.characterId, t.direction, t.motive, t.goal, t.obstacle, t.tactic].join(" | ")),
       foley: (sh.foley ?? []).map((f) => `${f.atSec} | ${f.sound}`),
+      actionSteps: (sh.actionSteps ?? []).map((x) => `${x.sec} | ${x.what}`),
     })),
   };
+}
+
+// ------------------------------------------------------------------ action steps: the director times every action
+
+/** No physical action on screen reads in under this (a look, a reach, a grab). */
+export const STEP_MIN_SEC = 1;
+/** Something passing from one person to another: offer, the other reacts, takes it. */
+export const HANDOFF_MIN_SEC = 2;
+/**
+ * A hand-over between people, written as a verb: "hands him the bottle", "hands it over", "passes it to",
+ * "gives the can to", "offers it to", "holds the bottle out to him", "takes it from her". Not "her right hand"
+ * or "gives a small nod".
+ */
+const HANDOFF =
+  /\b(hands? (it|the|a|an|one|him|her|them|over)\b|hand(ed|ing) (it|the|a|an|one|him|her|them|over)\b|pass(es|ed|ing)? (it|the|a|an|one|him|her|them)\b.{0,40}\bto\b|(gives?|gave|giving|offers?|offered|offering) (it|the|a|an|one)\b.{0,40}\bto\b|(gives?|gave|giving|offers?|offered|offering) (him|her|them) (it|the|a|an|one|his|her)\b(?! (small |quick |slight |little )?(nod|smile|look|glance|wave|wink|grin)\b)|holds? (it|the [\w-]+|her [\w-]+|his [\w-]+)( [\w-]+)? out to\b|holds? out\b.{0,40}\bto\b|takes? (it|the [\w-]+) from\b)/i;
+
+/** The least a step can take: a hand-over between people needs time to read, any action at least a second. */
+export function stepFloor(what: string): number {
+  return HANDOFF.test(what) ? HANDOFF_MIN_SEC : STEP_MIN_SEC;
+}
+
+/** The steps with each one raised to its floor (what the code believes, not what the director guessed). */
+export function flooredSteps(steps: Step[]): Step[] {
+  return steps.map((x) => ({ ...x, sec: Math.round(Math.max(x.sec, stepFloor(x.what)) * 10) / 10 }));
+}
+
+/** Natural duration of a shot's action from its steps (0 when it has none). */
+export function stepsSec(steps: Step[] | undefined): number {
+  return Math.round(flooredSteps(steps ?? []).reduce((a, x) => a + x.sec, 0) * 10) / 10;
 }
 
 /**
@@ -112,9 +196,12 @@ export function scriptToWire(s: DirectorScript) {
  */
 export function normalizeScript(input: DirectorScript | DirectorWire, range: { min: number; max: number }, maxTotalSec?: number, warnings: string[] = []): DirectorScript {
   const s = fromWire(input, warnings);
-  const characters = s.characters.slice(0, MAX_CAST);
+  // no cap on the cast (the user's rule, 2026-12-08): every person on screen gets a reference, or the video model invents them
+  const characters = s.characters.filter((c, i, all) => c.id && all.findIndex((x) => x.id === c.id) === i);
   const charIds = new Set(characters.map((c) => c.id));
-  const locIds = new Set(s.locations.map((l) => l.id));
+  const locations = s.locations.map((l) => ({ ...l, spots: (l.spots ?? []).filter((x, i, all) => all.findIndex((y) => y.id === x.id) === i) }));
+  const locIds = new Set(locations.map((l) => l.id));
+  const spotIds = (locId: string) => new Set((locations.find((l) => l.id === locId)?.spots ?? []).map((x) => x.id));
   let heroes = 0;
   const props = s.props.map((p) => {
     const hero = p.hero && heroes < MAX_HERO_PROPS;
@@ -136,13 +223,20 @@ export function normalizeScript(input: DirectorScript | DirectorWire, range: { m
     const durationSec = Math.min(range.max, Math.max(range.min, Math.round(Number(sh.durationSec) || 0), Math.ceil(editIn0 + Math.min(screen, range.max))));
     const screenSec = Math.round(Math.min(screen, durationSec) * 10) / 10;
     const editIn = Math.round(Math.min(editIn0, durationSec - screenSec) * 10) / 10;
+    // the director's own actionSec is a guess; its timed steps (each raised to its floor) are what the code trusts
+    const actionSteps = flooredSteps(sh.actionSteps ?? []);
+    const actionSec = Math.max(Number(sh.actionSec) || 0, stepsSec(actionSteps));
     return {
       ...sh,
       id,
+      actionSteps,
+      actionSec,
       durationSec,
       screenSec,
       editIn,
-      locationId: locIds.has(sh.locationId) ? sh.locationId : s.locations[0].id,
+      locationId: locIds.has(sh.locationId) ? sh.locationId : locations[0].id,
+      // a spot of another location (or an unknown one) is dropped; the take then has the wide location view only
+      spotId: spotIds(locIds.has(sh.locationId) ? sh.locationId : locations[0].id).has(sh.spotId ?? "") ? (sh.spotId as string) : "",
       characterIds: sh.characterIds.filter((c) => charIds.has(c)),
       propIds: sh.propIds.filter((p) => propIds.has(p)),
       camera: { ...sh.camera, lens: snapFov(sh.camera.lens) },
@@ -161,17 +255,21 @@ export function normalizeScript(input: DirectorScript | DirectorWire, range: { m
     const fitted = fitLengths(shots.map((x) => x.screenSec), maxTotalSec);
     shots.forEach((x, i) => (x.screenSec = Math.floor(fitted[i] * 10) / 10));
   }
-  return { ...s, characters, props, storyboardBeats: beats, shots };
+  const avoid = (s.avoid ?? []).map((x) => clipWords(String(x), 12)).filter(Boolean).slice(0, 5);
+  return { ...s, characters, locations, props, avoid, storyboardBeats: beats, shots };
 }
 
 export const END_CARD_SEC = 2.5;
+/** The closing product shot made from the client's real photo (stitch.ts), when the run has one. */
+export const PACKSHOT_SEC = 2;
 
 /**
  * How long the ad may run, the user's rule: never longer than the brief's length, up to 2 s shorter is
- * fine. The end card, when on, is part of that length.
+ * fine. The end card and the closing product shot, when the run has them, are part of that length.
+ * `packshot` is set on a run's brief snapshot when the client's product photo is sharp enough for it.
  */
-export function adBudget(b: { durationSec: number; endCard?: { enabled: boolean } }): { max: number; min: number } {
-  const max = Math.max(2, (b.durationSec || 12) - (b.endCard?.enabled ? END_CARD_SEC : 0));
+export function adBudget(b: { durationSec: number; endCard?: { enabled: boolean }; packshot?: unknown }): { max: number; min: number } {
+  const max = Math.max(2, (b.durationSec || 12) - (b.endCard?.enabled ? END_CARD_SEC : 0) - (b.packshot ? PACKSHOT_SEC : 0));
   return { max, min: Math.max(1, max - 2) };
 }
 
@@ -223,10 +321,19 @@ function styleItem(style: DirectorStyle): string {
     ? "Style matches a creative, stylised commercial and stays consistent with the plan"
     : "Looks like a real photograph from a filmed commercial (not CGI, illustration or 3D render)";
 }
+/**
+ * Checklist items about the product start with this tag. A product mismatch is the most serious failure:
+ * between two attempts that both fail, the one whose product items pass is kept (runner.ts).
+ */
+export const PRODUCT_TAG = "PRODUCT: ";
+export const isProductItem = (item: string) => item.startsWith(PRODUCT_TAG);
+/** True when every product item of a check passed (also when there are none). */
+export const productOk = (items: { item: string; ok: boolean }[]) => items.filter((x) => isProductItem(x.item)).every((x) => x.ok);
+
 /** Packaging must be the real one in every image (the reason a croissant once switched between a tray and a bag). */
 function packagingItems(s: DirectorScript): string[] {
   return s.product.packaging
-    ? [`Every package of the product shown is the real packaging from the product reference: ${s.product.packaging}. No other container type, colour or brand name`]
+    ? [`${PRODUCT_TAG}Every package of the product shown is the real packaging from the product reference: ${s.product.packaging}. No other container type, colour or brand name`]
     : [];
 }
 const CLEAN = "No broken anatomy (hands, fingers, faces, limbs) and no garbled or added text";
@@ -236,8 +343,8 @@ export function characterChecklist(s: DirectorScript, id: string, style: Directo
   return [
     `Exactly one person: ${c.name}`,
     "Looks like a real, ordinary person (natural skin texture, real hair), not a polished model or an airbrushed AI face",
-    ...c.keyFeatures.map((f) => `${c.name}: ${f}`),
-    `Wardrobe: ${c.wardrobe}`,
+    ...c.keyFeatures.slice(0, 6).map((f) => `${c.name}: ${clipWords(f, 10)}`),
+    `Wardrobe: ${clipWords(c.wardrobe, 25)}`,
     "Shows a full-body view and a head-and-shoulders close-up of the same person on a plain background",
     styleItem(style),
     CLEAN,
@@ -257,10 +364,25 @@ export function productChecklist(s: DirectorScript, style: DirectorStyle): strin
 
 export function locationChecklist(s: DirectorScript, id: string, style: DirectorStyle): string[] {
   const l = s.locations.find((x) => x.id === id)!;
+  // one short fact per item (2026-12-08): a whole floor plan as one item failed the image on any small detail
   return [
-    `The place is ${l.name}: ${l.description}`,
-    ...(l.layout ? [`The set pieces of the floor plan are visible in their planned place and form: ${l.layout}`] : []),
-    `Time of day and light: ${l.timeOfDay}${l.lighting ? `; ${l.lighting}` : ""}`,
+    `The place is ${l.name}: ${clipWords(l.description, 25)}`,
+    ...(l.spots ?? []).map((sp) => `${sp.name} is visible`),
+    `Time of day: ${clipWords(l.timeOfDay, 12)}`,
+    "No people in the frame",
+    styleItem(style),
+    "No garbled or added text",
+  ];
+}
+
+/** Checks for a spot's close view: the same place as the wide location plate, seen from that spot. */
+export function spotChecklist(s: DirectorScript, locId: string, spotId: string, style: DirectorStyle): string[] {
+  const l = s.locations.find((x) => x.id === locId)!;
+  const sp = (l.spots ?? []).find((x) => x.id === spotId)!;
+  return [
+    `The same place as the wide location reference, seen from closer: ${clipWords(sp.view, 20)}`,
+    `${sp.name} looks as it does in the wide location reference (same model, number of doors, colour and branding)`,
+    "The same light and time of day as the wide location reference",
     "No people in the frame",
     styleItem(style),
     "No garbled or added text",
@@ -270,37 +392,31 @@ export function locationChecklist(s: DirectorScript, id: string, style: Director
 export function propChecklist(s: DirectorScript, id: string, style: DirectorStyle): string[] {
   const p = s.props.find((x) => x.id === id)!;
   return [
-    `The prop is ${p.name}: ${p.description}`,
-    `If it holds or shows the product, every unit is exactly the product in the product reference${s.product.packaging ? ` (${s.product.packaging})` : ""}, with the same brand name; no other packaging or invented brand`,
+    `The prop is ${p.name}: ${clipWords(p.description, 20)}`,
+    `${PRODUCT_TAG}If it holds or shows the product, every unit is exactly the product in the product reference${s.product.packaging ? ` (${s.product.packaging})` : ""}, with the same brand name; no other packaging or invented brand`,
     "The prop alone on a plain background",
     styleItem(style),
   ];
 }
 
-export function keyframeChecklist(s: DirectorScript, shot: ScriptShot, style: DirectorStyle): string[] {
-  const loc = s.locations.find((l) => l.id === shot.locationId)!;
-  const cast = shot.characterIds.map((id) => s.characters.find((c) => c.id === id)!).filter(Boolean);
-  const items = [`Location: ${loc.name}`];
-  if (loc.layout) items.push(`The set matches the floor plan and the location reference (same set pieces in the same place and form; a shelf never becomes a table or counter): ${loc.layout}`);
-  if (shot.blocking) items.push(`People, product and camera are where the blocking puts them in that set: ${shot.blocking}`);
-  items.push(cast.length ? `Exactly ${cast.length} ${cast.length === 1 ? "person" : "people"} visible (${cast.map((c) => c.name).join(", ")}), no extra people` : "No people visible (hands at the edge of frame are fine)");
-  for (const c of cast) items.push(`${c.name} matches the reference: ${c.keyFeatures.slice(0, 4).join("; ")}; wardrobe: ${c.wardrobe}`);
-  if (shot.productVisible) {
-    items.push(`The product matches the product reference: ${s.product.keyFeatures.join("; ")}`);
-    items.push(...packagingItems(s));
-  }
-  for (const pid of shot.propIds) {
-    const p = s.props.find((x) => x.id === pid);
-    if (p) items.push(`Prop ${p.name} is present and looks like its reference: ${p.description}`);
-  }
-  items.push(`The moment shown is the shot's first frame: ${shot.startState}`);
-  if (cast.length && shot.performance) items.push(`Expressions and body language read as written, natural and not exaggerated: ${shot.performance}`);
-  items.push("Realistic: everything could happen in real life (food never on bare ground, concrete or dirty surfaces; objects at true size)");
-  items.push(`Camera: ${shot.camera.framing}, ${shot.camera.angle}`);
-  if (cast.length > 1) items.push(`Each person is on the side of frame the plan gives them: ${shot.startState}`);
-  items.push(`Light: ${shot.lighting}`);
-  items.push(styleItem(style));
-  items.push(CLEAN);
+/**
+ * Check of a storyboard sheet (the panels of `shots`, numbered from `first`, in a rows x cols grid). It checks
+ * what the video model takes from it: the grid (code cuts it), the sketch style, and each panel's staging.
+ * Likeness is loose on purpose: faces and surfaces come from the reference photos, not from the sketch.
+ */
+export function storyboardChecklist(s: DirectorScript, shots: ScriptShot[], grid: { rows: number; cols: number }, first: number): string[] {
+  const blank = grid.rows * grid.cols - shots.length;
+  const items = [
+    `Exactly ${grid.rows} rows x ${grid.cols} columns of equal panels separated by white gutters, numbered ${first} to ${first + shots.length - 1} in reading order${blank ? `; the last ${blank} panel(s) empty` : ""}`,
+    "Drawn as a grey pencil or marker storyboard sketch: not a photo, not a colour painting",
+  ];
+  // a panel is only a staging guide: who is in it and the framing, not every detail of the first frame
+  shots.forEach((sh, i) => {
+    const cast = sh.characterIds.map((id) => s.characters.find((c) => c.id === id)?.name ?? id);
+    items.push(`Panel ${first + i} (${sh.id}): ${clipWords(sh.camera.framing, 12)}; ${cast.length ? `${cast.join(", ")} in frame` : "no people (hands at the edge are fine)"}${sh.productVisible ? "; the product is visible" : ""}`);
+  });
+  items.push("Each person keeps the same hair, build and wardrobe and the same screen side from panel to panel");
+  items.push("No text other than the panel numbers");
   return items;
 }
 
@@ -308,11 +424,9 @@ export function keyframeChecklist(s: DirectorScript, shot: ScriptShot, style: Di
 export function shotSpec(s: DirectorScript, shot: ScriptShot): string {
   const loc = s.locations.find((l) => l.id === shot.locationId);
   return [
-    `Shot ${shot.id} (${shot.beat}), on screen ${screenOf(shot)} s (from a ${shot.durationSec} s clip), in ${loc?.name ?? shot.locationId}.`,
-    `First frame: ${shot.startState}`,
-    `Action: ${shot.action}`,
-    `Camera: ${shot.camera.framing}, ${shot.camera.angle}, ${shot.camera.lens}, ${shot.camera.movement}.`,
-    `Light: ${shot.lighting}.`,
+    `Shot ${shot.id} (${shot.beat}) in ${loc?.name ?? shot.locationId}.`,
+    `First frame: ${clipWords(shot.startState, 40)}`,
+    `Camera: ${shot.camera.framing}, ${shot.camera.angle}.`,
   ].join("\n");
 }
 
@@ -328,8 +442,15 @@ export interface Scene extends ScriptShot {
 const sceneNeed = (screen: number) => Math.ceil(screen + 1);
 
 /**
- * Groups the script's shots into scenes: a new scene starts at a change of place, after a dissolve
- * (a jump in time), or when the take would be longer than the video model allows.
+ * Most shots one take may film. Coke run 74671375 (2026-12-08): a 15 s take of three shots that also walked from
+ * the fridge to the table dropped beats and morphed the set halfway through.
+ */
+export const MAX_SHOTS_PER_TAKE = 2;
+
+/**
+ * Groups the script's shots into scenes: a new scene starts at a change of place or of spot inside it (the fridge,
+ * then the table), after a dissolve (a jump in time), after MAX_SHOTS_PER_TAKE shots, or when the take would be
+ * longer than the video model allows.
  */
 export function scenesOf(s: DirectorScript, clip: { min: number; max: number }): Scene[] {
   const groups: ScriptShot[][] = [];
@@ -338,7 +459,8 @@ export function scenesOf(s: DirectorScript, clip: { min: number; max: number }):
     const cur = groups.at(-1);
     const prev = s.shots[i - 1];
     const screen = (cur ?? []).reduce((a, x) => a + screenOf(x), 0) + screenOf(sh);
-    if (!cur || sh.locationId !== cur[0].locationId || prev?.cutToNext === "dissolve" || sceneNeed(screen) > clip.max) groups.push([sh]);
+    const newPlace = !cur || sh.locationId !== cur[0].locationId || (sh.spotId ?? "") !== (cur[0].spotId ?? "");
+    if (newPlace || prev?.cutToNext === "dissolve" || cur!.length >= MAX_SHOTS_PER_TAKE || sceneNeed(screen) > clip.max) groups.push([sh]);
     else cur.push(sh);
   }
   return groups.map((g, k) => {
@@ -377,30 +499,28 @@ export function unitsOf(s: DirectorScript, cfg: { unit?: "shot" | "scene"; shotS
 /** The shot a unit starts with (its keyframe is the take's first frame). */
 export const firstShotId = (u: ScriptShot) => (u as Scene).shotIds?.[0] ?? u.id;
 
-/** Yes/no checks for a generated clip, done on frames sampled through the whole clip. */
+/**
+ * Yes/no checks for a generated clip, done on frames sampled through the whole clip. Only what a viewer would
+ * notice (2026-12-08): the right people and no extras, every beat played, the product right, the set steady, no
+ * glitches, real-time speed, the brief's own "never" rules. Set details (a fan's colour, a stool's place) are not checked.
+ */
 export function videoChecklist(s: DirectorScript, u: ScriptShot, style: DirectorStyle): string[] {
   const items: string[] = [];
-  for (const id of u.characterIds) {
-    const c = s.characters.find((x) => x.id === id);
-    if (c) items.push(`${c.name} looks like the reference in every frame they appear in (same face, hair and wardrobe: ${c.keyFeatures.slice(0, 4).join("; ")})`);
-  }
-  if (u.productVisible) {
-    items.push(`The product looks like the product reference in every frame: ${s.product.keyFeatures.join("; ")}`);
-    if (s.product.packaging) items.push(`Every package shown is the real packaging from the product reference: ${s.product.packaging}. It never turns into another container, colour or brand`);
-  }
-  const loc = s.locations.find((l) => l.id === u.locationId);
-  if (loc) items.push(loc.layout ? `The set keeps its floor plan in every frame and across every cut: ${loc.layout}. Nothing moves or turns into something else (a shelf never becomes a table or counter), and people stay where the blocking puts them` : `The place stays ${loc.name}`);
-  const shotsOf = ((u as Scene).shotIds?.length ? (u as Scene).shotIds.map((id) => s.shots.find((x) => x.id === id)).filter((x): x is ScriptShot => !!x) : [u]);
-  const looks = shotsOf.map((x) => x.productLook).filter(Boolean);
-  if (looks.length) items.push(`The product looks exactly as described in every frame it appears in: ${looks.join(" ")}`);
-  const frames = shotsOf.map((x) => x.inFrame).filter(Boolean);
-  if (frames.length) items.push(`The set piece in frame matches the plan in every beat, with the product in its planned place: ${frames.join(" ")}`);
-  const foley = shotsOf.flatMap((x) => (x.foley ?? []).map((f) => f.sound));
-  if (foley.length) items.push(`The moments that make these sounds are visible on screen (the sounds themselves are not judged): ${foley.join("; ")}`);
-  items.push("No glitches: nothing appears, duplicates, morphs or melts; hands, faces and the product stay intact; no sudden jump to a different picture");
-  if (u.characterIds.length && u.performance) items.push(`The acting reads clearly and naturally, not exaggerated or blank: ${u.performance}`);
-  if ((u as Scene).shotIds?.length > 1) items.push("Across the take's internal cuts, people keep their sides of frame and their direction of movement, and eyelines match (no jarring flips)");
-  items.push("Realistic: everything could happen in real life (food never on bare ground, concrete or dirty surfaces; objects at true size)");
+  const shotsOf = (u as Scene).shotIds?.length ? (u as Scene).shotIds.map((id) => s.shots.find((x) => x.id === id)).filter((x): x is ScriptShot => !!x) : [u];
+  const cast = u.characterIds.map((id) => s.characters.find((x) => x.id === id)).filter((c): c is DirectorScript["characters"][number] => !!c);
+  for (const c of cast) items.push(`${c.name} looks like their reference image (face, hair, wardrobe) wherever they appear`);
+  items.push(cast.length ? `The people are ${cast.map((c) => c.name).join(", ")}: nobody else in the action, nobody twice (passers-by far in the background are fine)` : "No people in the action (hands at the edge of frame are fine)");
+  // every beat of the take, on the take's clock (the same beats the video prompt gives)
+  const win = takeWindows(shotsOf);
+  shotsOf.forEach((x, i) => {
+    const beats = beatWindows(x, win[i]);
+    if (beats.length) for (const b of beats) items.push(`Happens on screen (around ${b.start}-${b.end} s): ${clipWords(b.what, 30)}`);
+    else items.push(`Happens on screen: ${clipWords(stripTimestamps(x.action), 30)}`);
+  });
+  if (u.productVisible) items.push(`${PRODUCT_TAG}The product looks like the product reference photos in every frame (shape, colours, logo and label; it never changes design)`);
+  items.push("The set stays the same place as the location references; nothing in it morphs or changes between moments");
+  items.push("No glitches: nothing appears, duplicates, merges, morphs or melts; hands, faces and the product stay intact");
+  for (const a of s.avoid ?? []) items.push(`Never shown: ${a}`);
   if (!/slow[ -]?mo/i.test(u.action)) items.push("Motion plays at real-time speed (no slow motion)");
   items.push(style === "creative" ? "The look stays consistent with the plan" : "Looks like live-action footage, not CGI or animation");
   return items;
@@ -412,20 +532,115 @@ export function videoChecklist(s: DirectorScript, u: ScriptShot, style: Director
 export const actionOf = (sh: { actionSec?: number; screenSec?: number; durationSec: number }) => (sh.actionSec && sh.actionSec > 0 ? sh.actionSec : screenOf(sh));
 
 /**
+ * Video models play actions slower than real life, so a shot is planned with this much screen time per second
+ * of natural action (the action fills about 80% of it): the end of the action stays on screen.
+ */
+export const ACTION_MARGIN = 1.2;
+/** Screen time a shot's action needs, with the margin. */
+export const actionNeed = (sh: { actionSec?: number; screenSec?: number; durationSec: number }) => Math.round(actionOf(sh) * ACTION_MARGIN * 10) / 10;
+
+/**
+ * The latest time written in a shot's action text ("0-1.5 s: ...", "at 3.2s ..."), in seconds of the generated clip;
+ * 0 when it has none. Speeds ("5 km/h") and angles are not times.
+ */
+export function lastActionTime(action: string): number {
+  let max = 0;
+  for (const m of action.matchAll(/(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)\b/gi)) max = Math.max(max, Number(m[1]));
+  return max;
+}
+
+/**
  * The user's rule: fewer beats fully played beat more beats rushed. Lists what breaks it: a shot shorter
- * on screen than its action, beats that need more time than the ad has, an ad over or well under its length.
+ * on screen than its action (with the margin for slow video models), an action whose own timestamps run past
+ * the part that is shown, beats that need more time than the ad has, an ad over or well under its length.
  */
 export function timingIssues(s: DirectorScript, budget: { max: number; min: number }): string[] {
   const out: string[] = [];
-  for (const sh of s.shots)
-    if (sh.screenSec < actionOf(sh) - 0.25) out.push(`${sh.id} is on screen ${sh.screenSec} s but its action takes ${actionOf(sh)} s at natural speed: give it the time or simplify the action.`);
-  const need = s.shots.reduce((a, x) => a + actionOf(x), 0);
-  if (need > budget.max + 0.25) out.push(`The actions need ${need.toFixed(1)} s at natural speed but the ad is at most ${budget.max} s: shorten or simplify the beats the client did not write (every storyboard beat stays) so each beat plays at natural speed.`);
+  for (const sh of s.shots) {
+    if (!sh.actionSteps?.length)
+      out.push(`${sh.id} has no actionSteps: list every physical action of the shot as "sec | what happens", timed at natural speed, so its real length can be checked.`);
+    if (sh.screenSec < actionNeed(sh) - 0.25)
+      out.push(`${sh.id} is on screen ${sh.screenSec} s but its action takes ${actionOf(sh)} s at natural speed, and video models play actions slower, so it needs about ${actionNeed(sh)} s on screen: give it the time or simplify the action.`);
+    const last = lastActionTime(sh.action);
+    const shownEnd = editInOf(sh) + sh.screenSec;
+    if (last > shownEnd + 0.5 && last <= sh.durationSec + 0.5)
+      out.push(`${sh.id}'s action runs to ${last} s of its clip, but only ${editInOf(sh)}-${shownEnd.toFixed(1)} s is on screen, so the end of the action is cut off: give it more screen time, start it earlier (editIn), or simplify the action. Its actionSec must cover everything the action text describes.`);
+  }
+  const need = s.shots.reduce((a, x) => a + actionNeed(x), 0);
+  if (need > budget.max + 0.25) out.push(`The actions need about ${need.toFixed(1)} s on screen (natural speed plus the margin for slow video models) but the ad is at most ${budget.max} s: drop or simplify the beats the client did not write (every storyboard beat stays) so each beat plays at natural speed. Never rush a beat to fit.`);
   const screen = s.shots.reduce((a, x) => a + x.screenSec, 0);
   if (screen > budget.max + 0.05) out.push(`The screen times add up to ${screen.toFixed(1)} s, over the hard limit of ${budget.max} s.`);
   if (screen < budget.min - 0.25) out.push(`The screen times add up to only ${screen.toFixed(1)} s; the ad should run ${budget.min}-${budget.max} s: let the beats breathe.`);
   return out;
 }
+
+/** How far over the ad's length the timed actions may run before the run stops (rounding, small slack). */
+export const OVERRUN_TOLERANCE_SEC = 1;
+
+export interface StoryOverrun {
+  /** screen time the actions need (natural speed with the margin) */
+  need: number;
+  max: number;
+  /** the shots, longest need first, with the storyboard beats they carry */
+  shots: { id: string; need: number; beats: string[] }[];
+}
+
+/**
+ * The story does not fit the ad even after the director's revision: its timed actions need more screen time
+ * than the ad has. The ad's length is a hard limit (real ad slots are fixed), so the run stops before any image
+ * or video is paid for instead of squeezing the shots. null when it fits.
+ */
+export function storyOverrun(s: DirectorScript, budget: { max: number }): StoryOverrun | null {
+  const need = Math.round(s.shots.reduce((a, x) => a + actionNeed(x), 0) * 10) / 10;
+  if (need <= budget.max + OVERRUN_TOLERANCE_SEC) return null;
+  const shots = s.shots.map((x) => ({ id: x.id, need: actionNeed(x), beats: x.storyboardBeatIds ?? [] })).sort((a, b) => b.need - a.need);
+  return { need, max: budget.max, shots };
+}
+
+export function overrunMessage(o: StoryOverrun, storyboardBeats: { id: string; text: string }[] = []): string {
+  const beat = (id: string) => storyboardBeats.find((b) => b.id === id)?.text;
+  const lines = o.shots
+    .slice(0, 4)
+    .map((x) => `${x.id} needs ${x.need} s${x.beats.length ? ` (${x.beats.map((id) => (beat(id) ? `${id}: "${beat(id)!.slice(0, 70)}"` : id)).join("; ")})` : ""}`);
+  return `Stopped before any images or video were made: at natural speed the story needs about ${o.need} s on screen, but the ad is ${o.max} s, even after the director's revision. Longest shots: ${lines.join(" · ")}. Shorten the storyboard or make the ad longer and start a new run, or press Resume to go ahead with the shots squeezed to fit.`;
+}
+
+/** No beat sent to the video model is shorter than this: quicker beats get skipped, not played (seen on Omni). */
+export const MIN_BEAT_SEC = 1.5;
+
+/**
+ * A shot's timed steps laid onto its window of the take's clock and grouped so no beat is under MIN_BEAT_SEC:
+ * the steps are stretched to fill the window (the margin for slow video models), then quick ones are merged
+ * with their neighbours. [] when the shot has no steps.
+ */
+export function beatWindows(sh: { actionSteps?: Step[] }, win: { start: number; end: number }): { start: number; end: number; what: string }[] {
+  const steps = flooredSteps(sh.actionSteps ?? []);
+  const total = steps.reduce((a, x) => a + x.sec, 0);
+  if (!steps.length || total <= 0) return [];
+  const scale = Math.max(0, win.end - win.start) / total;
+  const groups: { sec: number; what: string[] }[] = [];
+  for (const st of steps) {
+    const cur = groups.at(-1);
+    if (cur && cur.sec * scale < MIN_BEAT_SEC) {
+      cur.sec += st.sec;
+      cur.what.push(st.what);
+    } else groups.push({ sec: st.sec, what: [st.what] });
+  }
+  if (groups.length > 1 && groups.at(-1)!.sec * scale < MIN_BEAT_SEC) {
+    const last = groups.pop()!;
+    groups.at(-1)!.sec += last.sec;
+    groups.at(-1)!.what.push(...last.what);
+  }
+  let t = win.start;
+  return groups.map((g, i) => {
+    const start = t;
+    t = i === groups.length - 1 ? win.end : t + g.sec * scale;
+    return { start: Math.round(start * 10) / 10, end: Math.round(t * 10) / 10, what: g.what.join("; then ") };
+  });
+}
+
+/** The action text without its own clip timestamps ("0.0-0.4 s: "), for prompts that use beatWindows instead. */
+export const stripTimestamps = (action: string) => action.replace(/\b\d+(?:\.\d+)?\s*(?:-|–|to)\s*\d+(?:\.\d+)?\s*s(?:ec(?:onds?)?)?\s*:\s*/gi, "");
 
 /**
  * The client's storyboard must be on screen: every beat in "storyboardBeats" is covered by at least one shot,
@@ -444,10 +659,30 @@ export function coverageIssues(s: DirectorScript, storyboard = ""): string[] {
 }
 
 /**
- * Last resort after the director's revision: every shot gets at least its natural action time (and a clip
- * long enough to hold it), then everything is scaled to fit the hard length limit.
+ * Shrinks lengths to fit `cap`, taking only the time above each one's floor first (in proportion to it).
+ * Only when the floors alone are over the cap are they shrunk too. `squeezed` lists the indexes cut below their floor.
  */
-export function enforceTiming(s: DirectorScript, range: { min: number; max: number }, budget: { max: number }): DirectorScript {
+export function fitAboveFloors(lens: number[], floors: number[], cap: number): { lens: number[]; squeezed: number[] } {
+  const total = lens.reduce((a, b) => a + b, 0);
+  if (total <= cap + 1e-6) return { lens, squeezed: [] };
+  const fl = lens.map((l, i) => Math.min(l, floors[i]));
+  const floorSum = fl.reduce((a, b) => a + b, 0);
+  if (floorSum <= cap + 1e-6) {
+    const slack = total - floorSum;
+    const f = slack > 0 ? (cap - floorSum) / slack : 0;
+    return { lens: lens.map((l, i) => Math.floor((fl[i] + (l - fl[i]) * f) * 100) / 100), squeezed: [] };
+  }
+  const scaled = fitLengths(fl, cap);
+  return { lens: scaled, squeezed: scaled.map((l, i) => (l < fl[i] - 0.05 ? i : -1)).filter((i) => i >= 0) };
+}
+
+/**
+ * Last resort after the director's revision: every shot gets at least its natural action time (and a clip
+ * long enough to hold it). To fit the hard length limit only the time above each action is shortened; a shot
+ * is cut below its action time only when the actions alone are longer than the ad, and that shot is listed in
+ * `squeezed` so the run page can show it (its action will be cut off on screen).
+ */
+export function enforceTiming(s: DirectorScript, range: { min: number; max: number }, budget: { max: number }): DirectorScript & { squeezed: string[] } {
   const shots = s.shots.map((sh) => {
     const actionSec = Math.min(range.max, Math.max(0.5, Math.round(actionOf(sh) * 10) / 10));
     const screenSec = Math.max(sh.screenSec, actionSec);
@@ -455,7 +690,42 @@ export function enforceTiming(s: DirectorScript, range: { min: number; max: numb
     const editIn = Math.max(0, Math.min(sh.editIn, durationSec - screenSec));
     return { ...sh, actionSec, screenSec: Math.min(screenSec, durationSec), durationSec, editIn };
   });
-  const fitted = fitLengths(shots.map((x) => x.screenSec), budget.max);
-  shots.forEach((x, i) => (x.screenSec = Math.floor(fitted[i] * 10) / 10));
-  return { ...s, shots };
+  const fit = fitAboveFloors(shots.map((x) => x.screenSec), shots.map((x) => x.actionSec), budget.max);
+  shots.forEach((x, i) => (x.screenSec = Math.floor(fit.lens[i] * 10) / 10));
+  return { ...s, shots, squeezed: fit.squeezed.map((i) => shots[i].id) };
+}
+
+// ------------------------------------------------------------------ the reviewer's script edits (step 9)
+
+/** A shot's action text rebuilt from its steps, timed on the part of the clip that is shown. */
+export function actionFromSteps(sh: Pick<ScriptShot, "actionSteps" | "editIn" | "screenSec">): string {
+  const beats = beatWindows(sh, { start: sh.editIn, end: sh.editIn + sh.screenSec });
+  return beats.map((b) => `${b.start}-${b.end} s: ${b.what.replace(/[.\s]+$/, "")}.`).join(" ");
+}
+
+/**
+ * The script with the reviewer's rewrites laid over it (DirectorConfig.scriptEdits). Only a shot's steps, its
+ * action text (rebuilt from the steps) and its cast change: timing stays, so scenes and the edit keep their shape.
+ */
+export function applyScriptEdits(s: DirectorScript, edits?: Record<string, ShotEdit>): DirectorScript {
+  if (!edits || !Object.keys(edits).length) return s;
+  const known = new Set(s.characters.map((c) => c.id));
+  return {
+    ...s,
+    shots: s.shots.map((sh) => {
+      const e = edits[sh.id];
+      if (!e?.actionSteps?.length) return sh;
+      const next = { ...sh, actionSteps: e.actionSteps.map((x) => ({ sec: x.sec, what: x.what })), characterIds: e.characterIds.filter((id) => known.has(id)) };
+      return { ...next, action: actionFromSteps(next) };
+    }),
+  };
+}
+
+/** The people of a shot: the ids given, plus anyone named in its steps (whole-word match on the name). */
+export function castFromSteps(characters: { id: string; name: string }[], steps: { what: string }[], ids: string[]): string[] {
+  const text = steps.map((x) => x.what).join(" ").toLowerCase();
+  const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const named = characters.filter((c) => new RegExp(`\\b${esc(c.name.toLowerCase())}\\b`).test(text)).map((c) => c.id);
+  const known = new Set(characters.map((c) => c.id));
+  return [...new Set([...ids.filter((id) => known.has(id)), ...named])];
 }

@@ -2,10 +2,12 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Ban, MessageSquarePlus, Play, RefreshCw, Trash2 } from "lucide-react";
+import { Ban, Crosshair, Pencil, Play, RefreshCw, Scissors, Trash2 } from "lucide-react";
 import { api, secs, usd, when } from "@/lib/client";
 import { ErrorBox, LoadingBlock, Notice, PageHeader, StatusBadge, VendorChip } from "@/components/ui";
 import { CheckedImage, DownloadLink, StepRail, media } from "@/components/director-parts";
+import { SceneEditor, SceneTimeline, type SceneBound } from "@/components/scene-editor";
+import { SceneScript } from "@/components/scene-script";
 
 /** Live run snapshot over Server-Sent Events, with a plain fetch as the first load and fallback. */
 function useDirectorRun(id: string) {
@@ -44,7 +46,7 @@ export default function DirectorRunPage() {
 
   if (error) return <ErrorBox message={error} retry={reload} />;
   if (!data) return <LoadingBlock rows={4} />;
-  const { run, script, references, shots, stitches, notes, vendors, costByStep } = data;
+  const { run, script, references, storyboard, shots, stitches, notes, vendors, costByStep } = data;
   const active = run.active;
   const act = async (url: string, json?: unknown) => {
     setActionError(null);
@@ -79,7 +81,7 @@ export default function DirectorRunPage() {
               </button>
             )}
             {!active && script && (["gemini", "bytedance"] as const).filter((v) => v !== run.config.vendors.video).map((v) => (
-              <button key={v} className="btn btn-sm" title="New run with the same script, references and keyframes; only the shot breakdown and the clips are made again"
+              <button key={v} className="btn btn-sm" title="New run with the same script, references and storyboard; only the clips are made again"
                 onClick={async () => {
                   setActionError(null);
                   try {
@@ -89,13 +91,18 @@ export default function DirectorRunPage() {
                     setActionError((e as Error).message);
                   }
                 }}>
-                <Play size={14} /> Same keyframes → {v === "gemini" ? "Gemini Omni" : "Seedance"} video
+                <Play size={14} /> Same storyboard → {v === "gemini" ? "Gemini Omni" : "Seedance"} video
               </button>
             ))}
             {!active && run.status === "completed" && (
               <button className="btn btn-sm" onClick={() => act(`/api/director/runs/${id}/restitch`)} title="Join the current clips again with ffmpeg; no model calls, $0">
                 <RefreshCw size={14} /> Re-stitch ($0)
               </button>
+            )}
+            {!active && run.status === "completed" && (
+              <Link className="btn btn-sm btn-primary" href={`/editor/${id}`} title="Open this run's clips in the video editor (ffmpeg only, $0)">
+                <Scissors size={14} /> Open in editor
+              </Link>
             )}
             {!active && ["failed", "cancelled", "aborted_budget"].includes(run.status) && (
               <button className="btn btn-sm btn-primary" onClick={() => act(`/api/director/runs/${id}/resume`)} title="Finished steps are kept and not paid for again">
@@ -120,7 +127,7 @@ export default function DirectorRunPage() {
       {actionError && <div className="mb-4"><Notice tone="bad">{actionError}</Notice></div>}
 
       {/* ------------------------------------------------------------ final ad + human review */}
-      <FinalAd runId={id} run={run} script={script} units={shots} stitch={finalStitch} stitches={stitches} notes={notes} active={active} onAction={reload} setError={setActionError} />
+      <FinalAd runId={id} run={run} script={script} scriptOriginal={data.scriptOriginal ?? {}} units={shots} stitch={finalStitch} stitches={stitches} notes={notes} active={active} onAction={reload} setError={setActionError} aspectRatio={data.brief?.aspectRatio} />
 
       {/* ------------------------------------------------------------ script */}
       {script && (
@@ -141,6 +148,11 @@ export default function DirectorRunPage() {
           {script.timing?.draftIssues?.length > 0 && (
             <div className="mb-3 rounded-lg border border-line p-3 text-xs">
               <div className="mb-1 font-medium text-white">Timing review: the director&apos;s first draft rushed beats{script.timing.afterRevision.length ? "; the code enforced natural action times after the revision" : " and was revised"}</div>
+              {script.timing.squeezed?.length > 0 && (
+                <p className="mb-1 text-red-300">
+                  The actions alone are longer than the ad, so {script.timing.squeezed.join(", ")} {script.timing.squeezed.length > 1 ? "were" : "was"} cut shorter than {script.timing.squeezed.length > 1 ? "their actions" : "its action"}.
+                </p>
+              )}
               <ul className="list-disc pl-4 text-muted">
                 {script.timing.draftIssues.map((x: string, k: number) => (
                   <li key={k}>{x}</li>
@@ -216,13 +228,26 @@ export default function DirectorRunPage() {
         </section>
       )}
 
+      {/* ------------------------------------------------------------ storyboard */}
+      {storyboard?.length > 0 && (
+        <section className="mb-8">
+          <h2 className="mb-1 text-lg font-semibold text-white">5 · Storyboard</h2>
+          <p className="mb-3 text-sm text-muted">The whole ad as numbered sketch panels, one per shot. Each video take gets its own panels and its neighbours&apos; as a loose guide; looks come from the reference photos.</p>
+          <div className="grid gap-4 md:grid-cols-2">
+            {storyboard.map((b: any) => (
+              <CheckedImage key={b.sheet} title={`Storyboard sheet ${b.sheet}`} data={b} aspect={data.brief?.aspectRatio === "9:16" ? "aspect-[9/16]" : "aspect-video"} />
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* ------------------------------------------------------------ shots */}
       {shots.length > 0 && (
         <section className="mb-8">
-          <h2 className="mb-1 text-lg font-semibold text-white">4–7 · Shots: breakdown, keyframe + check B, video</h2>
+          <h2 className="mb-1 text-lg font-semibold text-white">4–7 · Shots: take prompt, storyboard panel, video</h2>
           <div className="flex flex-col gap-4">
             {shots.map((s: any) => (
-              <ShotCard key={s.shot.id} s={s} />
+              <ShotCard key={s.shot.id} s={s} squeezed={script?.timing?.squeezed ?? []} />
             ))}
           </div>
         </section>
@@ -254,7 +279,7 @@ export default function DirectorRunPage() {
   );
 }
 
-function ShotCard({ s }: { s: any }) {
+function ShotCard({ s, squeezed = [] }: { s: any; squeezed?: string[] }) {
   const failedVideos = s.videos.filter((v: any) => v.status === "refused" || v.status === "failed");
   const running = s.videos.some((v: any) => v.status === "running");
   return (
@@ -266,7 +291,7 @@ function ShotCard({ s }: { s: any }) {
         <span className="chip border-line text-muted">→ {CUT_LABEL[s.shot.cutToNext] ?? s.shot.cutToNext}</span>
       </div>
       <div className="grid gap-4 lg:grid-cols-3">
-        <CheckedImage title="Keyframe (first frame)" subtitle={s.shot.startState} data={s.keyframe} />
+        <CheckedImage title={s.keyframe?.choice?.source === "storyboard" ? "Storyboard panel (guide)" : "Keyframe (guide)"} subtitle={s.shot.startState} data={s.keyframe} />
         <div className="card overflow-hidden">
           <div className="aspect-video bg-bg">
             {s.currentClip ? <video src={media(s.currentClip.path)} controls className="h-full w-full" /> : <div className="flex h-full items-center justify-center text-xs text-muted">{running ? "generating video…" : "waiting"}</div>}
@@ -285,9 +310,12 @@ function ShotCard({ s }: { s: any }) {
             ))}
             {s.videos.some((v: any) => v.reroll) && <p className="mt-1 text-violet-300">Re-rolled after a human note</p>}
             {s.currentClip?.reason && (
-              <p className={`mt-1 ${s.currentClip.flagged ? "text-amber-300" : s.currentClip.passed ? "text-emerald-300" : "text-muted"}`}>
+              <p className={`mt-1 ${s.currentClip.productOk === false ? "text-red-300" : s.currentClip.flagged ? "text-amber-300" : s.currentClip.passed ? "text-emerald-300" : "text-muted"}`}>
                 Video check: {s.currentClip.reason}
               </p>
+            )}
+            {(s.scene?.shotIds ?? [s.shot.id]).some((id: string) => squeezed.includes(id)) && (
+              <p className="mt-1 text-red-300">Timing: {s.scene ? "a shot in this take" : "this shot"} was cut shorter than its action to fit the ad&apos;s length, so the end of its action may be cut off.</p>
             )}
             {s.currentClip?.checkItems?.filter((x: any) => !x.ok).map((x: any, k: number) => (
               <p key={k} className="text-amber-200/90">✗ {x.item} · {x.note}</p>
@@ -303,13 +331,13 @@ function ShotCard({ s }: { s: any }) {
           {s.plan ? (
             <div className="flex flex-col gap-2">
               <div>
-                <div className="label">Video prompt (condensed for the video model)</div>
+                <div className="label">Video prompt</div>
                 <p className="text-slate-300">{s.plan.videoPrompt}</p>
               </div>
               {s.plan.continuityIn && <p className="text-muted">↤ continues: {s.plan.continuityIn}</p>}
               {s.plan.continuityOut && <p className="text-muted">↦ hands over: {s.plan.continuityOut}</p>}
               <details>
-                <summary className="cursor-pointer text-muted">Keyframe prompt</summary>
+                <summary className="cursor-pointer text-muted">Storyboard panel</summary>
                 <p className="mt-1 text-slate-400">{s.plan.keyframePrompt}</p>
               </details>
               {s.videos.length > 0 && (
@@ -324,7 +352,7 @@ function ShotCard({ s }: { s: any }) {
               )}
             </div>
           ) : (
-            <p className="text-muted">Shot breakdown not written yet.</p>
+            <p className="text-muted">Script not written yet.</p>
           )}
         </div>
       </div>
@@ -332,12 +360,18 @@ function ShotCard({ s }: { s: any }) {
   );
 }
 
-function FinalAd({ runId, run, script, units, stitch, stitches, notes, active, onAction, setError }: any) {
+function FinalAd({ runId, run, script, scriptOriginal, units, stitch, stitches, notes, active, onAction, setError, aspectRatio }: any) {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [shotId, setShotId] = useState("");
-  const [timeSec, setTimeSec] = useState<number | null>(null);
-  const [text, setText] = useState("");
+  const [selected, setSelected] = useState("");
+  const [now, setNow] = useState(0);
+  const [seek, setSeek] = useState<{ t: number; n: number } | null>(null);
   const [mode, setMode] = useState<Record<string, string>>({});
+  // the note opened in the scene editor with "Go to" (its id; the note itself is read fresh from the list)
+  const [openNoteId, setOpenNoteId] = useState<string | null>(null);
+  const openNote = notes.find((n: any) => n.id === openNoteId) ?? null;
+  // bumped by "Go to" / "Edit": the scene editor scrolls into view and takes the cursor
+  const [focus, setFocus] = useState(0);
+  const aspect = aspectRatio === "9:16" ? "aspect-[9/16]" : "aspect-video";
 
   // shot boundaries in the stitched ad, so a timestamp maps to a shot
   const bounds = useMemo(() => {
@@ -346,36 +380,64 @@ function FinalAd({ runId, run, script, units, stitch, stitches, notes, active, o
     return (units?.length ? units : (script?.shots ?? []).map((shot: any) => ({ shot }))).map((u: any) => {
       const s = u.shot;
       const len = u.edit?.screenSec ?? s.screenSec ?? s.durationSec;
-      const b = { id: s.id, from: Math.round(t * 10) / 10, to: Math.round((t + len) * 10) / 10 };
+      const editIn = u.edit?.segments?.[0]?.editIn ?? u.edit?.editIn ?? s.editIn ?? 0;
+      const b: SceneBound = { id: s.id, from: Math.round(t * 10) / 10, to: Math.round((t + len) * 10) / 10, editIn };
       t += len;
       return b;
     });
   }, [script, units]);
 
-  const markNow = () => {
+  // the notes grouped by scene, in the order the scenes play
+  const noteGroups = useMemo(() => {
+    const order = (id: string) => {
+      const k = bounds.findIndex((b: SceneBound) => b.id === id);
+      return k < 0 ? 999 : k;
+    };
+    const ids = [...new Set<string>(notes.map((n: any) => n.shotId))].sort((a, b) => order(a) - order(b));
+    return ids.map((id) => ({ id, notes: notes.filter((n: any) => n.shotId === id) }));
+  }, [notes, bounds]);
+  const sel = selected || bounds[0]?.id || "";
+  const selUnit = units?.find((u: any) => u.shot.id === sel);
+  const selBound = bounds.find((b: SceneBound) => b.id === sel);
+  // pausing the ad opens the scene under the playhead, at the same moment of its own clip
+  const onAdPause = () => {
     const t = videoRef.current?.currentTime ?? 0;
-    setTimeSec(Math.round(t * 10) / 10);
-    const hit = bounds.find((b: any) => t >= b.from && t < b.to) ?? bounds.at(-1);
-    if (hit) setShotId(hit.id);
+    const hit = bounds.find((b: SceneBound) => t >= b.from && t < b.to);
+    if (!hit) return;
+    setSelected(hit.id);
+    setSeek({ t: Math.round((hit.editIn + (t - hit.from)) * 10) / 10, n: Date.now() });
   };
-
-  const add = async () => {
+  const pick = (b: SceneBound) => {
+    setOpenNoteId(null);
+    setSelected(b.id);
+    if (videoRef.current) videoRef.current.currentTime = b.from;
+    setSeek({ t: b.editIn, n: Date.now() });
+  };
+  // one re-roll per scene: the server puts every open note of the scene into the same take
+  // a scene whose script was rewritten gets a new storyboard panel by default (the old one shows the old script)
+  const scriptEdited = (sceneId: string) => {
+    const u = (units ?? []).find((x: any) => x.shot.id === sceneId);
+    const ids: string[] = u?.scene?.shotIds ?? [sceneId];
+    return ids.some((k) => run.config?.scriptEdits?.[k]);
+  };
+  const modeOf = (sceneId: string) => mode[sceneId] ?? (scriptEdited(sceneId) ? "keyframe" : "video");
+  // one re-roll per scene: the scene's script as it is now, with every open note of the scene
+  const reroll = async (sceneId: string, how?: string) => {
     try {
-      await api(`/api/director/runs/${runId}/notes`, { method: "POST", json: { shotId: shotId || bounds[0]?.id, timeSec, text } });
-      setText("");
-      setTimeSec(null);
+      await api(`/api/director/runs/${runId}/reroll`, { method: "POST", json: { unitId: sceneId, mode: how ?? modeOf(sceneId) } });
       onAction();
     } catch (e) {
       setError((e as Error).message);
     }
   };
-  const reroll = async (noteId: string) => {
-    try {
-      await api(`/api/director/runs/${runId}/notes/${noteId}/reroll`, { method: "POST", json: { mode: mode[noteId] ?? "video" } });
-      onAction();
-    } catch (e) {
-      setError((e as Error).message);
-    }
+  // opens the note's scene in the scene editor, at the moment it marks
+  const goToNote = (n: any, scroll = true) => {
+    const b = bounds.find((x: SceneBound) => x.id === n.shotId);
+    setOpenNoteId(n.id);
+    setSelected(n.shotId);
+    if (scroll) setFocus(Date.now());
+    if (b && videoRef.current) videoRef.current.currentTime = b.from + Math.max(0, (n.detail?.clipTimeSec ?? b.editIn) - b.editIn);
+    setSeek({ t: n.detail?.clipTimeSec ?? b?.editIn ?? 0, n: Date.now() });
   };
   const remove = async (noteId: string) => {
     try {
@@ -391,7 +453,7 @@ function FinalAd({ runId, run, script, units, stitch, stitches, notes, active, o
       <div className="card overflow-hidden">
         <div className="aspect-video bg-black">
           {stitch?.output?.path ? (
-            <video ref={videoRef} key={stitch.output.path} src={media(stitch.output.path)} controls className="h-full w-full" data-testid="director-final" />
+            <video ref={videoRef} key={stitch.output.path} src={media(stitch.output.path)} controls className="h-full w-full" data-testid="director-final" onPause={onAdPause} onTimeUpdate={(e) => setNow(e.currentTarget.currentTime)} />
           ) : (
             <div className="flex h-full items-center justify-center text-sm text-muted">{run.status === "running" ? "The ad appears here when every shot is done." : stitches.at(-1)?.error ?? "No final ad."}</div>
           )}
@@ -399,7 +461,8 @@ function FinalAd({ runId, run, script, units, stitch, stitches, notes, active, o
         {stitch?.output && (
           <div className="flex flex-wrap gap-1.5 p-3 text-xs text-muted">
             <span>8 · Stitch v{stitch.version}</span>
-            <span>· {stitch.output.seconds?.toFixed?.(1)}s</span>
+            <span>· {stitch.output.seconds?.toFixed?.(1)}s of shots</span>
+            {stitch.output.packshot && <span>· closing product shot: {stitch.output.packshot}</span>}
             <span>· end card: {stitch.output.endCard}</span>
             <span className="ml-auto"><DownloadLink path={stitch.output.path} name={`${run.name}-final-v${stitch.version}`} label="Download full ad" /></span>
             {stitch.output.transitions?.map((t: string, i: number) => (
@@ -407,59 +470,116 @@ function FinalAd({ runId, run, script, units, stitch, stitches, notes, active, o
             ))}
           </div>
         )}
+        {bounds.length > 0 && (
+          <div className="px-3 pb-3">
+            <SceneTimeline bounds={bounds} units={units ?? []} now={now} selected={sel} onSelect={pick} />
+            <p className="mt-1 text-[11px] text-muted">Click a scene, or pause the ad inside one, to review it on the right. The closing product shot and the end card come after the last scene.</p>
+          </div>
+        )}
       </div>
 
       <div className="card p-4">
         <h2 className="mb-1 font-semibold text-white">9 · Human review</h2>
-        <p className="mb-3 text-xs text-muted">Pause the ad where something is wrong, mark the moment, and say what to change. Re-roll makes only that shot again (with your note in its prompt) and re-stitches the ad.</p>
-        <div className="flex flex-wrap items-end gap-2">
-          <button className="btn btn-sm" onClick={markNow} disabled={!stitch?.output?.path}>Mark current time</button>
-          <select className="field !w-auto !py-1 text-xs" value={shotId} onChange={(e) => setShotId(e.target.value)} aria-label="Shot">
-            <option value="">shot…</option>
-            {bounds.map((b: any) => (
-              <option key={b.id} value={b.id}>
-                {b.id} ({b.from}–{b.to}s)
-              </option>
-            ))}
-          </select>
-          {timeSec != null && <span className="chip border-line text-muted">@ {timeSec}s</span>}
-        </div>
-        <textarea className="field mt-2 h-20 text-sm" placeholder="e.g. The bottle label is blurry; she should hold it in her right hand" value={text} onChange={(e) => setText(e.target.value)} />
-        <div className="mt-2 flex justify-end">
-          <button className="btn btn-sm btn-primary" disabled={!text.trim() || !(shotId || bounds[0])} onClick={add}>
-            <MessageSquarePlus size={14} /> Add note
-          </button>
-        </div>
-        <ul className="mt-3 flex flex-col gap-2">
-          {notes.map((n: any) => (
-            <li key={n.id} className="rounded-lg border border-line p-2 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-white">
-                  {n.shotId}
-                  {n.timeSec != null && <span className="text-muted"> @ {n.timeSec}s</span>}
-                </span>
-                <StatusBadge status={n.status === "rerolled" ? "completed" : n.status === "rerolling" ? "running" : n.status === "failed" ? "failed" : "pending"} />
-              </div>
-              <p className="mt-1 text-slate-300">{n.text}</p>
-              {n.status === "open" || n.status === "failed" ? (
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <select className="field !w-auto !py-1 text-xs" value={mode[n.id] ?? "video"} onChange={(e) => setMode({ ...mode, [n.id]: e.target.value })} aria-label="What to re-make">
-                    <option value="video">new clip from the same keyframe</option>
-                    <option value="keyframe">new keyframe + new clip</option>
-                    <option value="video-no-keyframe">new clip from references only (keyframe is wrong; no image cost)</option>
-                  </select>
-                  <button className="btn btn-sm" disabled={active} onClick={() => reroll(n.id)}>
-                    <RefreshCw size={12} /> Re-roll shot
-                  </button>
-                  {n.status === "open" && (
-                    <button className="btn btn-sm" onClick={() => remove(n.id)} aria-label="Delete note">
-                      <Trash2 size={12} />
-                    </button>
-                  )}
+        <p className="mb-3 text-xs text-muted">Scrub the scene to the bad moment, draw a box around what is wrong and say what to change. Re-roll makes only that scene again (your note, the spot and any image you add go into its prompt and its check) and re-stitches the ad.</p>
+        <SceneEditor
+          runId={runId}
+          unit={selUnit}
+          bound={selBound}
+          aspect={aspect}
+          seek={seek}
+          onAdded={onAction}
+          setError={setError}
+          note={openNote}
+          onNoteDone={() => setOpenNoteId(null)}
+          sceneNotes={notes.filter((n: any) => n.shotId === sel)}
+          onOpenNote={(id) => {
+            const n = notes.find((x: any) => x.id === id);
+            if (n) goToNote(n, false);
+          }}
+          focus={focus}
+        />
+        {selUnit && script && (
+          <div className="mt-2">
+            <SceneScript
+              runId={runId}
+              unit={selUnit}
+              script={script}
+              edits={run.config?.scriptEdits ?? {}}
+              original={scriptOriginal}
+              sceneNotes={notes.filter((n: any) => n.shotId === sel)}
+              active={active}
+              onSaved={onAction}
+              onReroll={(u, how) => reroll(u, how)}
+              setError={setError}
+            />
+          </div>
+        )}
+        <ul className="mt-3 flex flex-col gap-2" data-testid="note-groups">
+          {noteGroups.map((g) => {
+            const pending = g.notes.filter((n: any) => n.status === "open" || n.status === "failed");
+            return (
+              <li key={g.id} className={`rounded-lg border p-2 text-xs ${g.id === sel ? "border-sky-700" : "border-line"}`}>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className="font-medium text-white">
+                    {g.id} <span className="font-normal text-muted">· {g.notes.length} note{g.notes.length > 1 ? "s" : ""}</span>
+                  </span>
                 </div>
-              ) : null}
-            </li>
-          ))}
+                <ol className="flex flex-col gap-1.5">
+                  {g.notes.map((n: any, i: number) => (
+                    <li key={n.id} className={`rounded p-1.5 ${n.id === openNoteId ? "bg-sky-950/50 ring-1 ring-sky-500" : ""}`}>
+                      <div className="flex items-start gap-2">
+                        <span className="mt-0.5 rounded bg-sky-500 px-1 text-[10px] font-semibold text-black">{i + 1}</span>
+                        <div className="flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {n.timeSec != null && <span className="text-muted">@ {n.timeSec}s in the ad</span>}
+                            <StatusBadge status={n.status === "rerolled" ? "completed" : n.status === "rerolling" ? "running" : n.status === "failed" ? "failed" : "pending"} />
+                            <span className="ml-auto flex gap-1">
+                              <button className="btn btn-sm" onClick={() => goToNote(n)} title="Open this note in the scene editor above, at its moment">
+                                {n.status === "open" || n.status === "failed" ? <Pencil size={12} /> : <Crosshair size={12} />} {n.status === "open" || n.status === "failed" ? "Edit" : "Go to"}
+                              </button>
+                              {n.status === "open" && (
+                                <button className="btn btn-sm" onClick={() => remove(n.id)} aria-label="Delete note">
+                                  <Trash2 size={12} />
+                                </button>
+                              )}
+                            </span>
+                          </div>
+                          <p className="mt-1 whitespace-pre-wrap text-slate-300">{n.text}</p>
+                          {(n.detail?.framePath || n.detail?.ref) && (
+                            <div className="mt-1 flex flex-wrap items-center gap-2">
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              {n.detail.framePath && <img src={media(n.detail.framePath)} alt="marked frame" className="h-14 rounded" title={`marked at ${n.detail.clipTimeSec}s of the clip`} />}
+                              {n.detail.ref && (
+                                <span className="flex items-center gap-1 text-muted">
+                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                  <img src={media(n.detail.ref.path)} alt="reference" className="h-14 w-14 rounded object-cover" />
+                                  {n.detail.ref.label}
+                                  {n.detail.ref.scope === "all" && <span className="chip border-sky-700 text-sky-300">every scene</span>}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+                {pending.length > 0 && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-line pt-2">
+                    <select className="field !w-auto !py-1 text-xs" value={modeOf(g.id)} onChange={(e) => setMode({ ...mode, [g.id]: e.target.value })} aria-label="What to re-make">
+                      <option value="video">new clip from the same storyboard panel</option>
+                      <option value="keyframe">new storyboard panel + new clip</option>
+                      <option value="video-no-keyframe">new clip without its panel (the panel is wrong; no image cost)</option>
+                    </select>
+                    <button className="btn btn-sm" disabled={active} onClick={() => reroll(g.id)}>
+                      <RefreshCw size={12} /> Re-roll {g.id}
+                      {pending.length > 1 ? ` (${pending.length} notes, one take)` : ""}
+                    </button>
+                  </div>
+                )}
+              </li>
+            );
+          })}
         </ul>
         {notes.length === 0 && <p className="mt-2 text-xs text-muted">No notes yet. Latency of a shot re-roll: one video clip ({secs(60000)}–{secs(300000)} for real models).</p>}
       </div>

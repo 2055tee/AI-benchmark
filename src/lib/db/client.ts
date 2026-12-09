@@ -51,8 +51,10 @@ CREATE TABLE IF NOT EXISTS director_steps (id TEXT PRIMARY KEY, run_id TEXT NOT 
   cost_usd REAL NOT NULL DEFAULT 0, latency_ms INTEGER, is_mock INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, finished_at INTEGER);
 CREATE INDEX IF NOT EXISTS ds_run ON director_steps(run_id);
 CREATE TABLE IF NOT EXISTS director_notes (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, shot_id TEXT NOT NULL, time_sec REAL, text TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'open', reroll_key TEXT, created_at INTEGER NOT NULL);
+  status TEXT NOT NULL DEFAULT 'open', reroll_key TEXT, detail TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS dn_run ON director_notes(run_id);
+CREATE TABLE IF NOT EXISTS editor_projects (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, doc TEXT NOT NULL, bin TEXT NOT NULL DEFAULT '[]',
+  renders TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 `;
 
 /** Columns added after a database was first created: added in place to existing databases. */
@@ -62,6 +64,7 @@ const COLUMN_MIGRATIONS: [table: string, column: string, ddl: string][] = [
   ["briefs", "end_card", "ALTER TABLE briefs ADD COLUMN end_card TEXT NOT NULL DEFAULT '{}'"],
   ["pipelines", "mode", "ALTER TABLE pipelines ADD COLUMN mode TEXT NOT NULL DEFAULT 'creative'"],
   ["stage_nodes", "mode", "ALTER TABLE stage_nodes ADD COLUMN mode TEXT NOT NULL DEFAULT 'creative'"],
+  ["director_notes", "detail", "ALTER TABLE director_notes ADD COLUMN detail TEXT NOT NULL DEFAULT '{}'"],
 ];
 
 function migrate(sqlite: Database.Database) {

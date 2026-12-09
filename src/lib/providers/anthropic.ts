@@ -81,16 +81,25 @@ export class AnthropicAdapter extends BaseAdapter {
     const stream = this.client().messages.stream(
       {
         model,
-        max_tokens: 32000,
+        // high effort on the director's planning calls thinks a lot before the JSON; 32k ran out (2026-12-08). Opus 5.5 allows 128k.
+        max_tokens: 64000,
         system: req.system,
         messages: [{ role: "user", content: userContent(req) }],
-        output_config: { format: { type: "json_schema", schema: claudeSchema(jsonSchema) as Record<string, unknown> } },
+        output_config: {
+          ...(req.effort ? { effort: req.effort } : {}),
+          format: { type: "json_schema", schema: claudeSchema(jsonSchema) as Record<string, unknown> },
+        },
       },
       { signal: req.signal },
     );
     const msg = await stream.finalMessage();
     if ((msg.stop_reason as string) === "refusal") throw new RefusalError("Claude declined this request (refusal)");
-    if (msg.stop_reason === "max_tokens") throw new ProviderError("Claude hit max_tokens before finishing the JSON");
+    if (msg.stop_reason === "max_tokens") {
+      const err = new ProviderError("Claude hit max_tokens before finishing the JSON");
+      err.tokensIn = msg.usage.input_tokens;
+      err.tokensOut = msg.usage.output_tokens;
+      throw err;
+    }
     const text = msg.content.map((b) => (b.type === "text" ? b.text : "")).join("");
     if (!text.trim()) throw new ProviderError("Claude returned no JSON text");
     return { text, tokensIn: msg.usage.input_tokens, tokensOut: msg.usage.output_tokens };

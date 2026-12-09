@@ -99,7 +99,7 @@ export default function BriefsPage() {
             <div><label className="label" htmlFor="b-aud">Audience</label><input id="b-aud" className="field" value={editing.audience} onChange={(e) => set("audience", e.target.value)} required /></div>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div className="sm:col-span-1"><label className="label" htmlFor="b-tone">Tone</label><input id="b-tone" className="field" value={editing.tone} onChange={(e) => set("tone", e.target.value)} /></div>
-              <div><label className="label" htmlFor="b-dur">Duration (s)</label><input id="b-dur" type="number" min={4} max={60} className="field" value={editing.durationSec} onChange={(e) => set("durationSec", Number(e.target.value))} /></div>
+              <div><label className="label" htmlFor="b-dur">Duration (s)</label><input id="b-dur" type="number" min={4} max={60} step={0.5} className="field" value={editing.durationSec} onChange={(e) => set("durationSec", Number(e.target.value))} /></div>
               <div><label className="label" htmlFor="b-ar">Aspect ratio</label>
                 <select id="b-ar" className="field" value={editing.aspectRatio} onChange={(e) => set("aspectRatio", e.target.value)}><option>16:9</option><option>9:16</option><option>1:1</option></select></div>
             </div>

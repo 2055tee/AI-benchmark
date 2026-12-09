@@ -16,6 +16,11 @@ export interface Brief {
   assets?: BriefAssets;
   /** optional branded end card added after the final video */
   endCard?: EndCardSettings;
+  /**
+   * Only on a Director run's brief snapshot: the client's product photo used for the closing product shot,
+   * set when the run starts if the photo is sharp enough (see packshotPhoto). Never stored on the brief itself.
+   */
+  packshot?: AssetImage | null;
 }
 
 export interface EndCardSettings {
@@ -23,7 +28,9 @@ export interface EndCardSettings {
   logo: AssetImage | null;
   /** end line under the logo; empty = the tagline the script stage wrote */
   text: string;
-  /** #rrggbb */
+  /** the logo alone, no end line (for a logo image that already contains the slogan); needs a logo */
+  logoOnly: boolean;
+  /** #rrggbb; no longer set or used (the card's background is read from the logo), kept so stored briefs keep their cache keys */
   background: string;
 }
 

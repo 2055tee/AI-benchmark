@@ -118,7 +118,7 @@ export function assetKeys(b: Brief): Partial<Record<StageId, string>> {
     if (g?.images.length) out[stage] = sha([g.asReference, g.images.map((i) => i.path)]);
   }
   // the end card is part of the final video, so turning it on or changing it makes a new video node
-  if (b.endCard?.enabled) out.video = sha(["endCard", b.endCard.logo?.path ?? null, b.endCard.text, b.endCard.background]);
+  if (b.endCard?.enabled) out.video = sha(["endCard", b.endCard.logo?.path ?? null, b.endCard.text, b.endCard.background, ...(b.endCard.logoOnly ? ["logoOnly"] : [])]);
   return out;
 }
 

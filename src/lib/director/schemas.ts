@@ -52,8 +52,8 @@ export const directorShotSchema = z.object({
   propIds: z.array(z.string()),
   productVisible: z.boolean(),
   action: s(),
-  /** the exact physical acting the camera sees, per person ("" when nobody is in shot) */
-  performance: z.string(),
+  /** the exact physical acting the camera sees, per person; no longer asked for (2026-12-08: the reactions are in actionSteps) */
+  performance: z.string().default(""),
   /** where every person and the product are IN THE FLOOR PLAN, and where the camera stands and faces */
   blocking: s(),
   /** lens is a field of view in degrees (8 to 107); older scripts said "35mm" and are snapped */
@@ -64,7 +64,9 @@ export const directorShotSchema = z.object({
   endState: s(),
   cutToNext: z.enum(CUTS),
   cutNote: z.string(),
-  // ---- added 2026-12-05: every field has a default so scripts stored before it still parse
+  // ---- added 2026-12-05: every field has a default so scripts stored before it still parse.
+  // inFrame, productLook, cutBridge and actingTask are no longer asked for (2026-12-08: they only fed the
+  // 5,000-word video prompt); older scripts keep them.
   /** which storyboard beats (ids in storyboardBeats) this shot covers */
   storyboardBeatIds: z.array(z.string()).default([]),
   /** the set pieces visible in this shot, named as in the location's layout, with the product's exact position */
@@ -77,7 +79,20 @@ export const directorShotSchema = z.object({
   actingTask: z.array(z.object({ characterId: s(), direction: s(), motive: s(), goal: s(), obstacle: s(), tactic: s() })).default([]),
   /** timed sounds of handling and eating: atSec is seconds from the start of THIS shot's action */
   foley: z.array(z.object({ atSec: z.number(), sound: s() })).default([]),
+  // ---- added 2026-12-08
+  /** every physical action of the shot in order with its real-life duration; code adds them up into actionSec */
+  actionSteps: z.array(z.object({ sec: z.number(), what: s() })).default([]),
+  /** the spot of the location (one of its spots) where the camera works in this shot; "" on older scripts */
+  spotId: z.string().default(""),
 });
+
+/**
+ * A spot of a location: one set piece and the space around it where shots are filmed (the fridge, the table).
+ * Each spot gets its own reference view, so close shots have a picture of what the set looks like from there,
+ * and a take never walks from one spot to another (a new spot is a new take). Added 2026-12-08.
+ */
+export const spotSchema = z.object({ id: s(), name: s(), view: s() });
+export type LocationSpot = z.infer<typeof spotSchema>;
 
 export const directorScriptSchema = z.object({
   title: s(),
@@ -100,8 +115,10 @@ export const directorScriptSchema = z.object({
     }),
   ),
   /** layout: the fixed floor plan of the set; lighting: the fixed light of the place (every shot there keeps it) */
-  locations: z.array(z.object({ id: s(), name: s(), description: s(), timeOfDay: s(), layout: s(), lighting: s() })).min(1),
+  locations: z.array(z.object({ id: s(), name: s(), description: s(), timeOfDay: s(), layout: s(), lighting: s(), spots: z.array(spotSchema).default([]) })).min(1),
   props: z.array(z.object({ id: s(), name: s(), description: s(), hero: z.boolean() })),
+  /** short, concrete things the video must never show, from the brief's own rules ("a bottle held by the neck"); added 2026-12-08 */
+  avoid: z.array(z.string()).default([]),
   shots: z.array(directorShotSchema).min(1),
 });
 export type DirectorScript = z.infer<typeof directorScriptSchema>;
@@ -114,23 +131,26 @@ export type DirectorScript = z.infer<typeof directorScriptSchema>;
  * strings. normalizeScript() (script.ts) turns this back into the stored shape and snaps every string to the
  * nearest allowed value; directorScriptSchema then validates the result.
  *   storyboardBeats  "b1 | text"
- *   actingTask       "characterId | direction | motive | goal | obstacle | tactic"
  *   foley            "atSec | sound"
+ *   actionSteps      "sec | what happens"
+ *   spots            "id | name | what the camera sees there"
  */
-export const directorWireShotSchema = directorShotSchema.extend({
-  beat: z.string(),
-  cutToNext: z.string(),
-  camera: z.object({ angle: s(), lens: z.string(), framing: s(), movement: s() }),
-  storyboardBeatIds: z.array(z.string()),
-  inFrame: z.string(),
-  productLook: z.string(),
-  cutBridge: z.string(),
-  actingTask: z.array(z.string()),
-  foley: z.array(z.string()),
-});
+export const directorWireShotSchema = directorShotSchema
+  .omit({ performance: true, inFrame: true, productLook: true, cutBridge: true, actingTask: true })
+  .extend({
+    beat: z.string(),
+    cutToNext: z.string(),
+    camera: z.object({ angle: s(), lens: z.string(), framing: s(), movement: s() }),
+    storyboardBeatIds: z.array(z.string()),
+    foley: z.array(z.string()),
+    actionSteps: z.array(z.string()),
+    spotId: z.string(),
+  });
 export const directorWireSchema = directorScriptSchema.extend({
   grade: z.string(),
   storyboardBeats: z.array(z.string()),
+  locations: z.array(z.object({ id: s(), name: s(), description: s(), timeOfDay: s(), layout: s(), lighting: s(), spots: z.array(z.string()) })).min(1),
+  avoid: z.array(z.string()),
   shots: z.array(directorWireShotSchema).min(1),
 });
 export type DirectorWire = z.infer<typeof directorWireSchema>;
@@ -142,6 +162,17 @@ export type DirectorWire = z.infer<typeof directorWireSchema>;
  */
 export const directorPlanWireSchema = directorWireSchema.omit({ shots: true });
 export const directorShotsWireSchema = z.object({ shots: z.array(directorWireShotSchema).min(1) });
+
+/**
+ * Step 9, "Rewrite with the director": the director's new steps and people for the shots of one scene whose take
+ * failed because of the script. Steps are "sec | what happens" strings like the script's own actionSteps.
+ */
+export const sceneFixWireSchema = z.object({
+  shots: z.array(z.object({ id: z.string(), actionSteps: z.array(z.string()), characterIds: z.array(z.string()) })).min(1),
+  summary: z.string(),
+  notesUsed: z.array(z.number()),
+});
+export type SceneFixWire = z.infer<typeof sceneFixWireSchema>;
 export type DirectorPlanWire = z.infer<typeof directorPlanWireSchema>;
 export type DirectorShotsWire = z.infer<typeof directorShotsWireSchema>;
 
@@ -172,22 +203,12 @@ export const pickSchema = z.object({
 });
 export type PickResult = z.infer<typeof pickSchema>;
 
-// ------------------------------------------------------------------ step 4: shot breakdown
+// ------------------------------------------------------------------ step 4 (runs before 2026-12-08): shot breakdown
 
-export const breakdownSchema = z.object({
-  shots: z
-    .array(
-      z.object({
-        shotId: s(),
-        keyframePrompt: s(),
-        videoPrompt: s(),
-        continuityIn: z.string(),
-        continuityOut: z.string(),
-      }),
-    )
-    .min(1),
-});
-export type Breakdown = z.infer<typeof breakdownSchema>;
+/** What the old breakdown step stored; read only to show older runs. The panel captions and take prompts are now written by code. */
+export interface Breakdown {
+  shots: { shotId: string; keyframePrompt: string; videoPrompt: string; continuityIn: string; continuityOut: string }[];
+}
 
 // ------------------------------------------------------------------ step 8: the editor watches each clip
 
@@ -205,7 +226,3 @@ export interface EditDecision {
   reason: string;
 }
 
-// ------------------------------------------------------------------ scene mode: one take per scene
-
-/** The LLM writes only the timed beats of a take; code adds the fixed blocks around them (assemble.ts). */
-export const scenePromptSchema = z.object({ beats: s() });

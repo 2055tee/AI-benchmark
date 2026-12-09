@@ -108,6 +108,21 @@ describe("Omni video input", () => {
     expect(input[2].text.startsWith("<FIRST_FRAME>\nA runner")).toBe(true);
     expect(input[2].text).toContain("<IMAGE_REF_0>");
   });
+
+  it("tags the Director's keyframe as a loose composition guide and numbers the product views", async () => {
+    const { omniInput } = await import("@/lib/providers/gemini");
+    const img = (s: string, label: string) => ({ bytes: Buffer.from(s), mime: "image/png", label });
+    const input = omniInput({
+      prompt: "p",
+      aspectRatio: "16:9",
+      durationSec: 6,
+      references: [img("kf", "composition guide for the opening of s1 (framing, set and light; not a frame to copy)"), img("a", "the product: Cup (view 1 of 2)"), img("b", "the product: Cup (view 2 of 2)")],
+    }) as any[];
+    const text = input.at(-1).text as string;
+    expect(text).not.toContain("<FIRST_FRAME>");
+    expect(text).toMatch(/<IMAGE_REF_0> is a composition guide.*do not copy this image/);
+    expect(text).toContain("The product must look exactly like <IMAGE_REF_2> (view 2 of 2)");
+  });
 });
 
 describe("full cast", () => {

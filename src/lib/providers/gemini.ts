@@ -34,20 +34,26 @@ export function omniInput(req: VideoRequest): string | any[] {
   const lines: string[] = [];
   if (req.firstFrame) lines.push("<FIRST_FRAME>");
   lines.push(req.prompt);
-  if (refs.length) {
+  if (refs.length && !req.refsInPrompt) {
     for (const [i, r] of refs.entries()) {
       const label = r.label ?? (refs.length > 1 ? `Person ${i + 1}` : "The main character");
       lines.push(
         /^the product/i.test(label)
-          ? `The product must look exactly like <IMAGE_REF_${i}>: same shape, colours, materials and label.`
-          : /^(the location|storyboard)/i.test(label)
-            ? `${label}: same place, layout and light as <IMAGE_REF_${i}>.`
-            : `${label} must look exactly like <IMAGE_REF_${i}>: same face, hair, body and wardrobe.`,
+          ? `The product must look exactly like <IMAGE_REF_${i}>${/view \d+ of \d+/i.test(label) ? ` (${/view \d+ of \d+/i.exec(label)![0]})` : ""}: same shape, proportions, colours, materials, logo and label.`
+          : /^composition guide/i.test(label)
+            ? `<IMAGE_REF_${i}> is a ${label}: follow its framing and staging loosely for the opening; compose the opening frame yourself and do not copy this image or its drawing style.`
+            : /^storyboard sketch/i.test(label)
+              ? `<IMAGE_REF_${i}> is a ${label}. Use it only to understand the staging and the flow; the clip stays photoreal, never in a drawing style.`
+              : /^(the location|storyboard)/i.test(label)
+                ? `${label}: same place, layout and light as <IMAGE_REF_${i}>.`
+                : /from the reviewer/i.test(label) && !/^the (person|woman|man|girl|boy)/i.test(label)
+                  ? `<IMAGE_REF_${i}> shows ${label}.`
+                  : `${label} must look exactly like <IMAGE_REF_${i}>: same face, hair, body and wardrobe.`,
       );
     }
   }
   if (req.firstFrame) lines.push("Use the first image as the starting frame.");
-  if (refs.length) lines.push("Use the reference image(s) only as references for the character. Do not use them as literal frames.");
+  if (refs.length && !req.refsInPrompt) lines.push("Use the reference images only as references for the people, the product, the place and the composition. Do not use them as literal frames.");
   return [...(req.firstFrame ? [image(req.firstFrame)] : []), ...refs.map(image), { type: "text", text: lines.join("\n") }];
 }
 

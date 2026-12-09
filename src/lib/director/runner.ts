@@ -7,25 +7,25 @@ import { getDb } from "@/lib/db/client";
 import { artifacts, directorNotes, directorRuns, directorSteps } from "@/lib/db/schema";
 import { MODELS } from "@/config/models";
 import { getAdapter } from "@/lib/providers";
-import { CancelledError, RefusalError, type VideoImage } from "@/lib/providers/types";
+import { CancelledError, ProviderError, RefusalError, type VideoImage } from "@/lib/providers/types";
 import { MIME_BY_EXT, mediaPath, saveMedia } from "@/lib/media";
+import { splitPanels } from "@/lib/grid";
 import { appendEndCard } from "@/lib/endcard";
+import { endCardText } from "@/lib/pipeline/assets";
 import { BudgetGuard } from "@/lib/pipeline/budget";
 import { bus, ensureRecorder } from "@/lib/pipeline/runner";
 import type { AssetImage, Brief } from "@/lib/pipeline/types";
 import type { z } from "zod";
 import {
-  breakdownSchema,
   characterSheetSchema,
   checkSchema,
   directorPlanWireSchema,
   directorScriptSchema,
   directorShotsWireSchema,
   editSchema,
-  scenePromptSchema,
   pickSchema,
+  sceneFixWireSchema,
   type EditDecision,
-  type Breakdown,
   type CheckResult,
   type DirectorPlanWire,
   type DirectorScript,
@@ -35,8 +35,9 @@ import {
 import * as P from "./prompts";
 import {
   characterChecklist,
-  keyframeChecklist,
+  storyboardChecklist,
   locationChecklist,
+  spotChecklist,
   normalizeScript,
   productChecklist,
   propChecklist,
@@ -45,18 +46,25 @@ import {
   screenOf,
   firstShotId,
   unitsOf,
+  applyScriptEdits,
+  castFromSteps,
+  clipWords,
+  parseStep,
   videoChecklist,
   type Scene,
   adBudget,
   fitLengths,
   enforceTiming,
   timingIssues,
+  storyOverrun,
+  overrunMessage,
   coverageIssues,
   scriptToWire,
+  productOk,
 } from "./script";
-import { assemblePrompt } from "./assemble";
-import { clipFrames, stitchWithCuts } from "./stitch";
-import type { DirectorConfig, DirectorPhase, RefKind } from "./types";
+import { REFERENCES_SLOT, fillReferences, takePrompt } from "./assemble";
+import { appendPackshot, clipFrames, stitchWithCuts } from "./stitch";
+import type { DirectorConfig, DirectorPhase, NoteDetail, NoteRef, RefKind } from "./types";
 
 // ------------------------------------------------------------------ process state
 
@@ -166,10 +174,17 @@ async function step<T>(ctx: Ctx, def: StepDef, fn: (stepId: string) => Promise<S
   } catch (e) {
     ctx.guard.release(est);
     const status = e instanceof CancelledError || ctx.signal.aborted ? "cancelled" : e instanceof RefusalError ? "refused" : "failed";
+    // a failed call the vendor still billed (e.g. Claude at max_tokens) counts toward the run's spend
+    const billed = e instanceof ProviderError ? (e.costUsd ?? 0) : 0;
     db.update(directorSteps)
-      .set({ status, error: String((e as Error)?.message ?? e).slice(0, 2000), latencyMs: Date.now() - t0, finishedAt: Date.now() })
+      .set({ status, error: String((e as Error)?.message ?? e).slice(0, 2000), costUsd: billed, latencyMs: Date.now() - t0, finishedAt: Date.now() })
       .where(eq(directorSteps.id, id))
       .run();
+    if (billed > 0) {
+      ctx.guard.record(billed, 0);
+      const run = db.select({ s: directorRuns.spendUsd }).from(directorRuns).where(eq(directorRuns.id, ctx.runId)).get();
+      setRun(ctx.runId, { spendUsd: (run?.s ?? 0) + billed });
+    }
     emit(ctx.runId);
     throw e;
   }
@@ -187,9 +202,17 @@ function textEst(ctx: Ctx, inTok: number, outTok: number) {
   return getAdapter(ctx.cfg.vendors.script).estimateCost("text", { tokensIn: inTok, tokensOut: outTok });
 }
 
+/**
+ * The calls that plan the film (script, shot breakdown, a take's timed beats) think at high effort: Opus 5.5
+ * defaults to medium, and at medium the director under-timed its actions. Checks, picks and edits keep the default.
+ */
+const PLANNING_CALLS = new Set(["director_plan", "director_script"]);
+export const PLANNING_EFFORT = "high" as const;
+
 async function structured<T>(ctx: Ctx, stepId: string, schemaName: string, prompt: string, schema: z.ZodType<T>, images: VideoImage[], mockCtx: object) {
   const a = getAdapter(ctx.cfg.vendors.script);
-  const r = await a.generateStructured({ system: P.DIRECTOR_SYSTEM, prompt, schemaName, images, signal: ctx.signal, ctx: { runId: ctx.runId, nodeId: stepId }, meta: { director: mockCtx } }, schema);
+  const effort = PLANNING_CALLS.has(schemaName) ? PLANNING_EFFORT : undefined;
+  const r = await a.generateStructured({ system: P.DIRECTOR_SYSTEM, prompt, schemaName, images, effort, signal: ctx.signal, ctx: { runId: ctx.runId, nodeId: stepId }, meta: { director: mockCtx } }, schema);
   return { output: r.data, costUsd: r.costUsd, mock: r.mock };
 }
 
@@ -212,16 +235,20 @@ export interface Choice {
   refKind?: RefKind;
   path: string;
   mime: string;
-  /** "upload" = the client's own photo, used as a hard reference with no check */
-  source: "generated" | "upload";
+  /** "upload" = the client's own photo, used as a hard reference with no check; "storyboard" = a panel cut from the checked storyboard sheet */
+  source: "generated" | "upload" | "storyboard";
   attempt: number;
   attempts: number;
   passed: boolean;
   flagged: boolean;
   reason: string;
+  /** false when the check found the product wrong (items tagged PRODUCT:); absent when unchecked or older runs */
+  productOk?: boolean;
 }
 
 interface CheckedSpec {
+  /** false: on a failed check keep the image and note it, no regeneration (keyframes, which are only a guide) */
+  regenerate?: boolean;
   /** key prefix: "ref:character:c1", "keyframe:s2", "reroll:<note>:keyframe:s2" */
   prefix: string;
   kind: "reference" | "keyframe";
@@ -266,8 +293,11 @@ async function generateChecked(ctx: Ctx, s: CheckedSpec): Promise<Choice> {
     if (e instanceof CancelledError || e instanceof BudgetAbort) throw e;
     choice = { ...a1, attempt: 1, attempts: 1, passed: false, flagged: true, reason: `not checked: ${(e as Error).message}` };
   }
-  if (c1?.pass) choice = { ...a1, attempt: 1, attempts: 1, passed: true, flagged: false, reason: "passed every check" };
-  else if (c1 && ctx.cfg.maxRegenerations < 1) choice = { ...a1, attempt: 1, attempts: 1, passed: false, flagged: true, reason: "failed the check; regeneration is off" };
+  const p1 = c1 ? productOk(c1.items) : undefined;
+  if (c1?.pass) choice = { ...a1, attempt: 1, attempts: 1, passed: true, flagged: false, reason: "passed every check", productOk: true };
+  else if (c1 && s.regenerate === false)
+    choice = { ...a1, attempt: 1, attempts: 1, passed: false, flagged: true, productOk: p1, reason: `failed the check (${c1.items.filter((x) => !x.ok).length} item(s)); kept as a guide, not regenerated${p1 ? "" : "; its product is wrong, so the video model does not get it"}` };
+  else if (c1 && ctx.cfg.maxRegenerations < 1) choice = { ...a1, attempt: 1, attempts: 1, passed: false, flagged: true, reason: "failed the check; regeneration is off", productOk: p1 };
   else if (c1) {
     let a2: Img | null = null;
     try {
@@ -275,14 +305,19 @@ async function generateChecked(ctx: Ctx, s: CheckedSpec): Promise<Choice> {
     } catch (e) {
       if (e instanceof CancelledError || e instanceof BudgetAbort) throw e;
     }
-    if (!a2) choice = { ...a1, attempt: 1, attempts: 2, passed: false, flagged: true, reason: "failed the check; the regeneration failed" };
+    if (!a2) choice = { ...a1, attempt: 1, attempts: 2, passed: false, flagged: true, reason: "failed the check; the regeneration failed", productOk: p1 };
     else {
       const c2 = await runCheck(ctx, s, a2, 2).catch((e) => {
         if (e instanceof CancelledError || e instanceof BudgetAbort) throw e;
         return null;
       });
-      if (c2?.pass) choice = { ...a2, attempt: 2, attempts: 2, passed: true, flagged: false, reason: "the regeneration passed every check" };
-      else {
+      const p2 = c2 ? productOk(c2.items) : undefined;
+      if (c2?.pass) choice = { ...a2, attempt: 2, attempts: 2, passed: true, flagged: false, reason: "the regeneration passed every check", productOk: true };
+      // a wrong product is the worst failure: when only one attempt has the right product, it is kept without asking
+      else if (c2 && p1 !== p2) {
+        const b = !!p2;
+        choice = { ...(b ? a2 : a1), attempt: b ? 2 : 1, attempts: 2, passed: false, flagged: true, productOk: true, reason: `both attempts failed a check; kept ${b ? "B (attempt 2)" : "A (attempt 1)"}, the one whose product matches the references` };
+      } else {
         const compare = (s.compare ?? []).slice(0, 6);
         const prompt = P.pickPrompt(s.what, s.spec, s.items, compare.map((c) => c.label ?? "reference"));
         const pick = await step(ctx, { key: `${s.prefix}:pick`, step: "pick", item: s.item, attempt: 2, vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt, estUsd: textEst(ctx, 6000, 300) }, (id) =>
@@ -293,7 +328,16 @@ async function generateChecked(ctx: Ctx, s: CheckedSpec): Promise<Choice> {
         });
         const b = pick?.output.better === "B";
         const chosen = b ? a2 : a1;
-        choice = { ...chosen, attempt: b ? 2 : 1, attempts: 2, passed: false, flagged: true, reason: pick ? `both attempts failed a check; picked ${b ? "B (attempt 2)" : "A (attempt 1)"}: ${pick.output.reason}` : "both attempts failed a check; kept attempt 1" };
+        const pOk = b ? p2 : p1;
+        choice = {
+          ...chosen,
+          attempt: b ? 2 : 1,
+          attempts: 2,
+          passed: false,
+          flagged: true,
+          productOk: pOk,
+          reason: `${pOk === false ? "the product is wrong in both attempts; " : ""}${pick ? `both attempts failed a check; picked ${b ? "B (attempt 2)" : "A (attempt 1)"}: ${pick.output.reason}` : "both attempts failed a check; kept attempt 1"}`,
+        };
       }
     }
   }
@@ -356,8 +400,14 @@ async function doScript(ctx: Ctx): Promise<DirectorScript> {
     if (revised) script = revised.output;
   }
   const remaining = check(script);
-  const final = enforceTiming(script, ctx.cfg.shotSec, budget);
-  const r = await step(ctx, { key: "script", step: "scriptfinal", item: null }, async () => ({ output: { ...final, timing: { draftIssues: issues, afterRevision: remaining, enforced: timingIssues(script, budget).length > 0 }, warnings } }));
+  const { squeezed, ...final } = enforceTiming(script, ctx.cfg.shotSec, budget);
+  const overrun = storyOverrun(script, budget);
+  const r = await step(ctx, { key: "script", step: "scriptfinal", item: null }, async () => ({
+    output: { ...final, timing: { draftIssues: issues, afterRevision: remaining, enforced: timingIssues(script, budget).length > 0, squeezed, overrun }, warnings },
+  }));
+  // the ad's length is a hard limit: a story that cannot fit stops here, before any image or video is paid for.
+  // The script is stored, so Resume skips this check and goes ahead with the squeezed shots.
+  if (overrun) throw new Error(overrunMessage(overrun, script.storyboardBeats));
   return r.output;
 }
 
@@ -366,9 +416,30 @@ async function doScript(ctx: Ctx): Promise<DirectorScript> {
 export interface RefSet {
   characters: Record<string, Choice>;
   locations: Record<string, Choice>;
+  /** close views of a location's spots, keyed "locationId:spotId", made from the wide plate; absent on older runs */
+  spots?: Record<string, Choice>;
   props: Record<string, Choice>;
+  /** the main product image (the client's first photo, or the generated reference) */
   product: Choice;
+  /** every product view used as a reference, main one first (up to MAX_PRODUCT_VIEWS client photos); absent on older runs */
+  productViews?: Choice[];
   sheets: Record<string, { sheet: string; keyFeatures: string[] }>;
+}
+
+/** How many of the client's product photos go to the image and video models and the checks. */
+export const MAX_PRODUCT_VIEWS = 3;
+
+/** The product reference images, labelled "the product: name (view k of n)" when there are several. */
+function productRefs(s: DirectorScript, refs: Pick<RefSet, "product" | "productViews">, max = MAX_PRODUCT_VIEWS): VideoImage[] {
+  const views = (refs.productViews?.length ? refs.productViews : [refs.product]).slice(0, max);
+  return views.map((v, k) => readImage(v, views.length > 1 ? `the product: ${s.product.name} (view ${k + 1} of ${views.length})` : `the product: ${s.product.name}`));
+}
+
+/** The close view of the spot a shot is filmed at, labelled as a location so the video model keeps that set. */
+function spotRef(s: DirectorScript, refs: Pick<RefSet, "spots">, shot: ScriptShot): VideoImage | null {
+  const v = shot.spotId ? refs.spots?.[`${shot.locationId}:${shot.spotId}`] : undefined;
+  const sp = s.locations.find((l) => l.id === shot.locationId)?.spots?.find((x) => x.id === shot.spotId);
+  return v ? readImage(v, `the location, close view: ${sp?.name ?? shot.spotId}`) : null;
 }
 
 async function uploadChoice(ctx: Ctx, key: string, refKind: RefKind, item: string, img: AssetImage): Promise<Choice> {
@@ -403,6 +474,8 @@ async function doReferences(ctx: Ctx, s: DirectorScript): Promise<RefSet> {
       ? uploadChoice(ctx, "ref:product:product:choice", "product", "product", up.product[0])
       : generateChecked(ctx, { prefix: "ref:product:product", kind: "reference", refKind: "product", item: "product", what: `the product reference of ${s.product.name}`, spec: `${s.product.name}. ${s.product.description}`, items: productChecklist(s, style), prompt: P.productRefPrompt(s, style), refs: [] }),
   );
+  // the client's other product photos (other angles): hard references too, used as they are
+  const moreViews = up.product.slice(1, MAX_PRODUCT_VIEWS).map((img, k) => uploadChoice(ctx, `ref:product:view${k + 2}:choice`, "product", `product-view${k + 2}`, img));
   const locs = usedLocs.map((l) =>
     limit(async () => {
       const i = s.locations.findIndex((x) => x.id === l.id);
@@ -410,25 +483,38 @@ async function doReferences(ctx: Ctx, s: DirectorScript): Promise<RefSet> {
       const choice = up.locations[i]
         ? await uploadChoice(ctx, `${prefix}:choice`, "location", l.id, up.locations[i])
         : await generateChecked(ctx, { prefix, kind: "reference", refKind: "location", item: l.id, what: `the location plate of ${l.name}`, spec: `${l.name}. ${l.description}. ${l.timeOfDay}.`, items: locationChecklist(s, l.id, style), prompt: P.locationRefPrompt(l, style), refs: [] });
-      return [l.id, choice] as const;
+      // a close view of every spot a shot is filmed at, made from the wide plate (and checked against it) so the set
+      // stays the same: one wide view left the video model guessing what the fridge looks like up close (2026-12-08)
+      const wide = readImage(choice, `the wide view of ${l.name}`);
+      const used = (l.spots ?? []).filter((sp) => s.shots.some((sh) => sh.locationId === l.id && sh.spotId === sp.id));
+      const views = await Promise.all(
+        used.map(async (sp) => {
+          const v = await generateChecked(ctx, { prefix: `ref:spot:${l.id}:${sp.id}`, kind: "reference", refKind: "location", item: `${l.id}:${sp.id}`, what: `the close view of ${sp.name} in ${l.name}`, spec: `${sp.name} in ${l.name}: ${sp.view}`, items: spotChecklist(s, l.id, sp.id, style), prompt: P.spotRefPrompt(l, sp, style), refs: [wide], compare: [wide] });
+          return [`${l.id}:${sp.id}`, v] as const;
+        }),
+      );
+      return [l.id, choice, views] as const;
     }),
   );
   const props = heroProps.map((p) =>
     limit(async () => {
-      // a prop often holds the product (a crate of it, the last pack on a shelf): make and check it against the product reference
-      const productRef = readImage(await product, `the product: ${s.product.name}`);
-      const choice = await generateChecked(ctx, { prefix: `ref:prop:${p.id}`, kind: "reference", refKind: "prop", item: p.id, what: `the prop reference of ${p.name}`, spec: `${p.name}. ${p.description}.`, items: propChecklist(s, p.id, style), prompt: P.propRefPrompt(p, s, style), refs: [productRef], compare: [productRef] });
+      // a prop often holds the product (a crate of it, the last pack on a shelf): make and check it against every product view
+      const main = await product;
+      const views = productRefs(s, { product: main, productViews: [main, ...(await Promise.all(moreViews))] });
+      const choice = await generateChecked(ctx, { prefix: `ref:prop:${p.id}`, kind: "reference", refKind: "prop", item: p.id, what: `the prop reference of ${p.name}`, spec: `${p.name}. ${p.description}.`, items: propChecklist(s, p.id, style), prompt: P.propRefPrompt(p, s, style), refs: views, compare: views });
       return [p.id, choice] as const;
     }),
   );
   // wait for EVERY reference job before failing, so no paid call is still running when the run stops
-  await Promise.allSettled([...chars, product, ...locs, ...props]);
-  const [c, pr, l, pp] = await Promise.all([settle(chars), product, settle(locs), settle(props)]);
+  await Promise.allSettled([...chars, product, ...moreViews, ...locs, ...props]);
+  const [c, pr, mv, l, pp] = await Promise.all([settle(chars), product, settle(moreViews), settle(locs), settle(props)]);
   return {
     characters: Object.fromEntries(c.map(([id, ch]) => [id, ch])),
     sheets: Object.fromEntries(c.map(([id, , sh]) => [id, sh])),
     product: pr,
-    locations: Object.fromEntries(l),
+    productViews: [pr, ...mv],
+    locations: Object.fromEntries(l.map(([id, ch]) => [id, ch])),
+    spots: Object.fromEntries(l.flatMap(([, , v]) => v)),
     props: Object.fromEntries(pp),
   };
 }
@@ -441,19 +527,8 @@ async function settle<T>(items: Promise<T>[]): Promise<T[]> {
   return res.map((r) => (r as PromiseFulfilledResult<T>).value);
 }
 
-// ------------------------------------------------------------------ step 4: shot breakdown
-
-async function doBreakdown(ctx: Ctx, s: DirectorScript, refs: RefSet): Promise<Breakdown> {
-  const sheets = Object.fromEntries(Object.entries(refs.sheets).map(([id, x]) => [id, x.sheet]));
-  const prompt = P.breakdownPrompt(s, sheets, ctx.cfg.vendors.video, ctx.cfg.models.video, ctx.cfg.style);
-  const r = await step(ctx, { key: "breakdown", step: "breakdown", vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt, estUsd: textEst(ctx, 6000, 4000) }, (id) =>
-    structured(ctx, id, "director_breakdown", prompt, breakdownSchema, [], { shotIds: s.shots.map((x) => x.id) }),
-  );
-  return r.output;
-}
-
-const shotPlan = (bd: Breakdown, shot: ScriptShot, i: number) =>
-  bd.shots.find((x) => x.shotId === shot.id) ?? bd.shots[i] ?? { shotId: shot.id, keyframePrompt: shot.startState, videoPrompt: shot.action, continuityIn: "", continuityOut: "" };
+// step 4, the shot breakdown, is gone (2026-12-08): the panel captions and the take prompts are written by code
+// from the script, so no planning call rewrites the plan a second time.
 
 // ------------------------------------------------------------------ step 5 + 6: keyframes and check B
 
@@ -461,12 +536,14 @@ function shotRefs(s: DirectorScript, shot: ScriptShot, refs: RefSet): VideoImage
   const out: VideoImage[] = [];
   const loc = refs.locations[shot.locationId];
   const l = s.locations.find((x) => x.id === shot.locationId);
+  const spot = spotRef(s, refs, shot);
+  if (spot) out.push(spot);
   if (loc) out.push(readImage(loc, `the location: ${l?.name ?? shot.locationId}`));
   for (const id of shot.characterIds) {
     const c = s.characters.find((x) => x.id === id);
     if (refs.characters[id]) out.push(readImage(refs.characters[id], `the person: ${c?.name ?? id}`));
   }
-  if (shot.productVisible) out.push(readImage(refs.product, `the product: ${s.product.name}`));
+  if (shot.productVisible) out.push(...productRefs(s, refs));
   for (const pid of shot.propIds) {
     const p = s.props.find((x) => x.id === pid);
     if (refs.props[pid]) out.push(readImage(refs.props[pid], `the prop: ${p?.name ?? pid}`));
@@ -474,49 +551,143 @@ function shotRefs(s: DirectorScript, shot: ScriptShot, refs: RefSet): VideoImage
   return out;
 }
 
-function keyframeSpec(ctx: Ctx, s: DirectorScript, bd: Breakdown, refSet: RefSet, shot: ScriptShot, i: number, prefix: string, extra = ""): CheckedSpec {
-  const plan = shotPlan(bd, shot, i);
-  const refs = shotRefs(s, shot, refSet);
+/** Panels per storyboard sheet (a 3 x 3 grid). */
+export const PANELS_PER_SHEET = 9;
+
+/** Reference images for a storyboard sheet: each person, the main product view and each place in those shots (at most 6). */
+function boardRefs(s: DirectorScript, shots: ScriptShot[], refs: RefSet): VideoImage[] {
+  const out: VideoImage[] = [];
+  for (const id of [...new Set(shots.flatMap((x) => x.characterIds))])
+    if (refs.characters[id]) out.push(readImage(refs.characters[id], `the person: ${s.characters.find((c) => c.id === id)?.name ?? id}`));
+  if (shots.some((x) => x.productVisible)) out.push(...productRefs(s, refs, 1));
+  for (const id of [...new Set(shots.map((x) => x.locationId))])
+    if (refs.locations[id]) out.push(readImage(refs.locations[id], `the location: ${s.locations.find((l) => l.id === id)?.name ?? id}`));
+  // the spots' close views last: the wide view already places them; with a big cast they are the first to go
+  const seenSpot = new Set<string>();
+  for (const sh of shots) {
+    const v = spotRef(s, refs, sh);
+    if (v && !seenSpot.has(`${sh.locationId}:${sh.spotId}`)) {
+      seenSpot.add(`${sh.locationId}:${sh.spotId}`);
+      out.push(v);
+    }
+  }
+  return out.slice(0, 8);
+}
+
+/**
+ * A storyboard panel drawn on its own, for a human's "new panel" note: same sketch style (the sheet is attached),
+ * checked once and never regenerated (it is only a guide).
+ */
+function panelSpec(ctx: Ctx, s: DirectorScript, refSet: RefSet, shot: ScriptShot, i: number, prefix: string, extra = ""): CheckedSpec {
+  const refs = shotRefs(s, shot, refSet).slice(0, 5);
+  const sheet = stepOutput<Choice>(ctx.runId, `keyframe:board:${Math.floor(i / PANELS_PER_SHEET) + 1}:choice`)?.output;
+  const grid = { rows: 1, cols: 1 };
   return {
     prefix,
     kind: "keyframe",
     item: shot.id,
-    what: `the first frame (keyframe) of shot ${shot.id}`,
+    what: `the storyboard panel of shot ${shot.id}`,
     spec: shotSpec(s, shot),
-    items: keyframeChecklist(s, shot, ctx.cfg.style),
-    prompt: P.keyframePrompt(plan.keyframePrompt, shot, plan.continuityIn, ctx.cfg.style, s.locations.find((l) => l.id === shot.locationId)) + extra,
-    refs,
+    items: storyboardChecklist(s, [shot], grid, 1).filter((x) => !x.startsWith("Exactly")),
+    prompt: P.storyboardPanelPrompt(s, shot) + extra,
+    refs: sheet ? [readImage(sheet, "the storyboard sheet (drawing style only)"), ...refs] : refs,
     compare: refs,
+    regenerate: false,
   };
 }
 
-async function doKeyframes(ctx: Ctx, s: DirectorScript, bd: Breakdown, refs: RefSet): Promise<Record<string, Choice>> {
-  const limit = pLimit(3);
-  // every camera set-up gets a checked keyframe: a scene's first one is the take's first frame, the others are its storyboard
-  const res = await settle(s.shots.map((shot, i) => ({ shot, i })).map(({ shot, i }) => limit(async () => [shot.id, await generateChecked(ctx, keyframeSpec(ctx, s, bd, refs, shot, i, `keyframe:${shot.id}`))] as const)));
-  return Object.fromEntries(res);
+/**
+ * Step 5: the storyboard. The whole ad is drawn on one sheet (up to 9 numbered panels, one per shot, in sketch
+ * style) in a single image call, checked, regenerated once if it fails, and cut into panels by code. Each panel
+ * is stored as its shot's keyframe (key `keyframe:<shot>:choice`), so the video step, re-rolls and re-runs use it
+ * as before. The video model gets panels only as a loose guide (the user's rule).
+ */
+async function doStoryboard(ctx: Ctx, s: DirectorScript, refs: RefSet): Promise<Record<string, Choice>> {
+  const out: Record<string, Choice> = {};
+  let firstSheet: Choice | null = null;
+  for (let start = 0; start < s.shots.length; start += PANELS_PER_SHEET) {
+    const shots = s.shots.slice(start, start + PANELS_PER_SHEET);
+    const n = start / PANELS_PER_SHEET + 1;
+    const grid = P.boardGrid(shots.length);
+    const r = boardRefs(s, shots, refs);
+    const sheet = await generateChecked(ctx, {
+      prefix: `keyframe:board:${n}`,
+      kind: "keyframe",
+      item: `board${n}`,
+      what: `storyboard sheet ${n} (panels ${start + 1}-${start + shots.length})`,
+      spec: shots.map((sh) => shotSpec(s, sh)).join("\n\n"),
+      items: storyboardChecklist(s, shots, grid, start + 1),
+      prompt: P.storyboardSheetPrompt(s, shots, start + 1, ctx.brief.aspectRatio, s.shots.length),
+      // a later sheet copies the drawing style of the first
+      refs: firstSheet ? [readImage(firstSheet, "storyboard sheet 1 (match its drawing style)"), ...r].slice(0, 6) : r,
+      compare: r,
+    });
+    firstSheet ??= sheet;
+    // cut once per sheet choice; panels already stored (a resumed run) are kept
+    const missing = shots.filter((sh) => !stepOutput<Choice>(ctx.runId, `keyframe:${sh.id}:choice`));
+    let names: string[] = [];
+    try {
+      names = missing.length ? splitPanels(sheet.path, grid.rows, grid.cols, shots.length) : [];
+    } catch {
+      // no ffmpeg: every shot gets the whole sheet (its prompt names the shot's panel)
+      names = shots.map(() => sheet.path);
+    }
+    for (const [j, sh] of shots.entries()) {
+      const key = `keyframe:${sh.id}:choice`;
+      const done = stepOutput<Choice>(ctx.runId, key)?.output;
+      if (done) {
+        out[sh.id] = done;
+        continue;
+      }
+      const panel: Choice = {
+        kind: "keyframe",
+        source: "storyboard",
+        path: names[j],
+        mime: sheet.mime,
+        attempt: sheet.attempt,
+        attempts: sheet.attempts,
+        passed: sheet.passed,
+        flagged: sheet.flagged,
+        reason: `panel ${start + j + 1} of storyboard sheet ${n}${sheet.passed ? "" : `; the sheet: ${sheet.reason}`}`,
+      };
+      await step(ctx, { key, step: "choice", item: sh.id, attempt: panel.attempt }, async (id) => {
+        addArtifact(id, "image", sh.id, panel.path, panel.mime, { label: `storyboard panel ${start + j + 1}` });
+        return { output: panel };
+      });
+      out[sh.id] = panel;
+    }
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------ step 7: video
 
 interface VideoInputs {
   label: string;
-  firstFrame?: VideoImage;
   references: VideoImage[];
   /** true when no image of a person is sent, so the prompt must carry each person's look in words */
   needsIdentityText: boolean;
 }
 
+/** Most reference images sent with one clip. */
+const MAX_VIDEO_REFS = 8;
+
 /**
- * Inputs to try for one clip, best first. A step only runs when the vendor refused an input image
- * (Seedance refuses realistic faces): keyframe -> people + product references -> images without people -> text only.
+ * Inputs to try for one clip, best first. The keyframe is never the clip's forced first frame (the user's rule,
+ * 2026-12-06: forcing it looks AI-made and makes cuts jump): it goes in as a labelled composition guide among the
+ * references. A step only runs when the vendor refused an input image (Seedance refuses realistic faces):
+ * guide + people + product + place -> images without people -> text only.
+ * `things` are the product views and the place, most important first; `boards` the scene's other set-ups.
  */
-export function videoLadder(keyframe: VideoImage | null, people: VideoImage[], things: VideoImage[], boards: VideoImage[] = []): VideoInputs[] {
-  // storyboard frames (the scene's other set-ups) show people, so they go with the rungs that may show people
-  const withPeople = [...boards, ...people, ...things].slice(0, 8);
-  const list: VideoInputs[] = keyframe ? [{ label: boards.length ? "keyframe as first frame + storyboard" : "keyframe as first frame", firstFrame: keyframe, references: withPeople, needsIdentityText: false }] : [];
-  if (people.length || boards.length) list.push({ label: "people + product references", references: withPeople, needsIdentityText: false });
-  if (things.length) list.push({ label: "references without people", references: things, needsIdentityText: true });
+export function videoLadder(guide: VideoImage | null, people: VideoImage[], things: VideoImage[], boards: VideoImage[] = []): VideoInputs[] {
+  // the guide and the storyboard frames may show people, so they go only with the rung that may show people.
+  // When there are more images than fit, every person is kept first (a person with no reference is invented,
+  // differently in every take), then the product and the place, the guide, the storyboard frames.
+  const keep = new Set([...people, ...things, ...(guide ? [guide] : []), ...boards].slice(0, MAX_VIDEO_REFS));
+  const all = [...(guide ? [guide] : []), ...things, ...people, ...boards].filter((x) => keep.has(x));
+  const list: VideoInputs[] = [];
+  if (guide || people.length || boards.length) list.push({ label: guide ? "references + keyframe as a guide" : "people + product references", references: all, needsIdentityText: false });
+  if (things.length) list.push({ label: "references without people", references: things.slice(0, MAX_VIDEO_REFS), needsIdentityText: true });
   list.push({ label: "text only", references: [], needsIdentityText: true });
   return list;
 }
@@ -531,33 +702,37 @@ export interface ClipOutput {
   flagged?: boolean;
   reason?: string;
   checkItems?: { item: string; ok: boolean; note: string }[];
+  /** false when the video check found the product wrong in the chosen take */
+  productOk?: boolean;
 }
 
-/** keyframe null: the clip is made from the references only (used when the keyframe itself is wrong). */
-async function makeClip(ctx: Ctx, s: DirectorScript, refs: RefSet, shot: ScriptShot, basePrompt: string, keyframe: Choice | null, prefix: string, boards: VideoImage[] = []): Promise<ClipOutput> {
+/**
+ * keyframe null: the clip is made from the references only (used when the keyframe itself is wrong).
+ * A keyframe whose check found the product wrong is left out too: the product comes from the product photos.
+ */
+async function makeClip(ctx: Ctx, s: DirectorScript, refs: RefSet, shot: ScriptShot, basePrompt: string, keyframe: Choice | null, prefix: string, boards: VideoImage[] = [], review?: Review): Promise<ClipOutput> {
   const people = shot.characterIds.filter((id) => refs.characters[id]).map((id) => readImage(refs.characters[id], `the person: ${s.characters.find((c) => c.id === id)?.name ?? id}`));
-  const things: VideoImage[] = [];
-  if (shot.productVisible) things.push(readImage(refs.product, `the product: ${s.product.name}`));
+  // the reviewer's images come first: they correct something the other references got wrong
+  const things: VideoImage[] = [...(review?.refs ?? [])];
+  if (shot.productVisible) things.push(...productRefs(s, refs));
+  // the close view of the take's spot first: it shows the set from where the camera works; the wide view places it
+  const spot = spotRef(s, refs, shot);
+  if (spot) things.push(spot);
   const loc = refs.locations[shot.locationId];
   if (loc) things.push(readImage(loc, "the location"));
-  const ladder = videoLadder(keyframe ? readImage(keyframe, `first frame of ${shot.id}`) : null, people, things, boards);
-  const identity = shot.characterIds
-    .map((id) => {
-      const c = s.characters.find((x) => x.id === id);
-      const sh = refs.sheets[id];
-      return c ? `- ${c.name}: ${sh ? sh.keyFeatures.join(", ") : `${c.appearance}; ${c.wardrobe}`}` : "";
-    })
-    .filter(Boolean)
-    .join("\n");
+  const guide = keyframe && keyframe.productOk !== false ? readImage(keyframe, `composition guide for the opening of ${shot.id}: a storyboard sketch (framing and staging only; not a frame to copy, not a drawing style)`) : null;
+  const ladder = videoLadder(guide, people, things, boards);
+  const takeShots = unitShots(s, shot);
+  // the prompt's REFERENCES section names the images really sent; a person with no image is described in words
+  const ownList = basePrompt.includes(REFERENCES_SLOT);
   const refused: string[] = [];
   const a = getAdapter(ctx.cfg.vendors.video);
   for (let k = 0; k < ladder.length; k++) {
     const inp = ladder[k];
-    // the assembled prompt of a Seedance take already has an ACTIVE REFERENCES block with each person's look
-    const prompt = inp.needsIdentityText && identity && !/^ACTIVE REFERENCES$/m.test(basePrompt) ? `${basePrompt}\nPeople in this shot (draw them exactly like this):\n${identity}` : basePrompt;
+    const prompt = ownList ? fillReferences(basePrompt, ctx.cfg.vendors.video, inp.references, s, takeShots, refs.sheets) : basePrompt;
     try {
       const r = await step(ctx, { key: `${prefix}:${k + 1}`, step: "video", item: shot.id, attempt: k + 1, vendor: ctx.cfg.vendors.video, model: ctx.cfg.models.video, prompt, estUsd: a.estimateCost("video", { seconds: shot.durationSec }) }, async (id) => {
-        const res = await a.generateVideo({ prompt, aspectRatio: ctx.brief.aspectRatio, durationSec: shot.durationSec, firstFrame: inp.firstFrame, references: inp.references, signal: ctx.signal, ctx: { runId: ctx.runId, nodeId: id } });
+        const res = await a.generateVideo({ prompt, aspectRatio: ctx.brief.aspectRatio, durationSec: shot.durationSec, references: inp.references, refsInPrompt: ownList, signal: ctx.signal, ctx: { runId: ctx.runId, nodeId: id } });
         const name = saveMedia(res.bytes, res.mime);
         addArtifact(id, "video", shot.id, name, res.mime, { inputs: inp.label, refused: [...refused] });
         return { output: { path: name, seconds: res.seconds, inputs: inp.label, refused: [...refused] } as ClipOutput, costUsd: res.costUsd, mock: res.mock };
@@ -571,21 +746,39 @@ async function makeClip(ctx: Ctx, s: DirectorScript, refs: RefSet, shot: ScriptS
   throw new Error("unreachable");
 }
 
+/** The shots filmed in a unit: a scene's shots, or the shot itself. */
+const unitShots = (s: DirectorScript, u: ScriptShot): ScriptShot[] =>
+  (u as Scene).shotIds?.length ? (u as Scene).shotIds.map((id) => s.shots.find((x) => x.id === id)).filter((x): x is ScriptShot => !!x) : [u];
+
 /** People, product and place references of a clip, for the video check. */
 function clipRefs(s: DirectorScript, refs: RefSet, u: ScriptShot): VideoImage[] {
   const out: VideoImage[] = [];
+  // the product views first: they are what the strict PRODUCT items are judged against
+  if (u.productVisible) out.push(...productRefs(s, refs));
   for (const id of u.characterIds) if (refs.characters[id]) out.push(readImage(refs.characters[id], `the person: ${s.characters.find((c) => c.id === id)?.name ?? id}`));
-  if (u.productVisible) out.push(readImage(refs.product, `the product: ${s.product.name}`));
+  const spot = spotRef(s, refs, u);
+  if (spot) out.push(spot);
   if (refs.locations[u.locationId]) out.push(readImage(refs.locations[u.locationId], "the location"));
-  return out.slice(0, 6);
+  return out.slice(0, 8);
 }
 
+/** At most `n` items, evenly spread from the first to the last (all of them when there are no more than `n`). */
+export function spreadFrames<T>(xs: T[], n: number): T[] {
+  if (xs.length <= n) return xs;
+  return Array.from({ length: n }, (_, i) => xs[Math.round((i * (xs.length - 1)) / (n - 1))]);
+}
+
+/** Frame width for the video check of clips that show the product (others use clipFrames' 320 px). */
+const PRODUCT_CHECK_WIDTH = 640;
+
 /** Step 7b: the script model checks frames sampled through the clip against the references. null = could not check. */
-async function videoCheck(ctx: Ctx, s: DirectorScript, refs: RefSet, u: ScriptShot, clip: ClipOutput, attempt: number, prefix: string) {
-  const frames = (await clipFrames(clip.path, 2)).slice(0, 30);
+async function videoCheck(ctx: Ctx, s: DirectorScript, refs: RefSet, u: ScriptShot, clip: ClipOutput, attempt: number, prefix: string, review?: Review) {
+  // a product shot is checked on larger frames, so its logo and label can be compared at all (fewer of them, for cost)
+  // the frames are spread over the WHOLE clip: taking the first 24 at 2 fps hid the last 3 s of a 15 s take (Coke run e48a5e2c)
+  const frames = u.productVisible ? spreadFrames(await clipFrames(clip.path, 2, PRODUCT_CHECK_WIDTH), 24) : spreadFrames(await clipFrames(clip.path, 2), 30);
   if (!frames.length) return null;
-  const items = videoChecklist(s, u, ctx.cfg.style);
-  const compare = clipRefs(s, refs, u);
+  const items = [...videoChecklist(s, u, ctx.cfg.style), ...(review?.items ?? [])];
+  const compare = [...(review?.compare ?? []), ...clipRefs(s, refs, u)].slice(0, 6);
   const prompt = P.videoCheckPrompt(`the clip of ${u.id}`, items, frames.map((f) => f.t), compare.map((c) => c.label ?? "reference"));
   const r = await step(ctx, { key: `${prefix}:check:${attempt}`, step: "videocheck", item: u.id, attempt, vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt, estUsd: textEst(ctx, 6000, 900) }, (id) =>
     structured(ctx, id, "director_check", prompt, checkSchema, [...frames.map((f) => ({ bytes: f.bytes, mime: "image/jpeg", label: `t=${f.t.toFixed(1)}s` })), ...compare], { items, attempt }),
@@ -594,91 +787,159 @@ async function videoCheck(ctx: Ctx, s: DirectorScript, refs: RefSet, u: ScriptSh
   return { items: out, fix: r.output.fix, pass: out.every((x) => x.ok) };
 }
 
+type TakeCheck = { items: { item: string; ok: boolean; note: string }[]; pass: boolean } | null;
+
+/**
+ * Which of two checked takes to keep: 1 or 2. A take that passes wins; then the take whose product matches
+ * the references (a wrong product is the worst failure); then the one with more items right; a tie keeps the first.
+ */
+export function pickTake(k1: TakeCheck, k2: TakeCheck): 1 | 2 {
+  if (!k2) return 1;
+  if (k2.pass) return 2;
+  if (!k1) return 2;
+  const p1 = productOk(k1.items);
+  const p2 = productOk(k2.items);
+  if (p1 !== p2) return p2 ? 2 : 1;
+  const score = (k: NonNullable<TakeCheck>) => k.items.filter((x) => x.ok).length;
+  return score(k2) > score(k1) ? 2 : 1;
+}
+
 function nonFatal(e: unknown): null {
   if (e instanceof CancelledError || e instanceof BudgetAbort) throw e;
   return null;
+}
+
+/** What a reviewer's note adds to a scene's redo: reference images for the video model, check items, images for the checker. */
+export interface Review {
+  refs: VideoImage[];
+  items: string[];
+  compare: VideoImage[];
+}
+
+/** Reviewer images that apply to a unit: its own notes' images, and every note image marked "every scene". Newest first, at most 2. */
+export function reviewerRefs(notes: { shotId: string; createdAt: number; detail: NoteDetail }[], unitId: string): NoteRef[] {
+  return notes
+    .filter((n) => n.detail.ref && (n.detail.ref.scope === "all" || n.shotId === unitId))
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((n) => n.detail.ref!)
+    .slice(0, 2);
+}
+
+/** The Review for a redo from one note. */
+/** The Review for a scene's redo from its notes (all of the scene's open notes, in the order they were written). */
+function reviewFor(ctx: Ctx, notes: { id: string; text: string; detail: NoteDetail }[], unitId: string): Review {
+  const all = getDb()
+    .select()
+    .from(directorNotes)
+    .where(eq(directorNotes.runId, ctx.runId))
+    .all()
+    .map((n) => ({ ...n, detail: (JSON.parse(n.detail || "{}") ?? {}) as NoteDetail }));
+  const label = (r: NoteRef) => `${r.label} (a reference from the reviewer: it must look exactly like this)`;
+  const refs = reviewerRefs(all, unitId).map((r) => readImage({ path: r.path, mime: r.mime }, label(r)));
+  const marked = notes.filter((n) => n.detail.framePath);
+  const items = notes.map((note) => {
+    const where = P.noteWhere(note.detail);
+    const k = marked.indexOf(note);
+    const frame = k < 0 ? "" : `; compare with the reviewer's marked frame${marked.length > 1 ? ` ${k + 1}` : ""}, where the red box shows the problem`;
+    return `REVIEWER'S FIX${where ? ` (${where} in the last version)` : ""}: ${note.text}. It is fixed in this clip${frame}`;
+  });
+  const compare = [
+    // at most 3 marked frames, so the references still fit beside them
+    ...marked.slice(0, 3).map((n, k) => readImage({ path: n.detail.framePath!, mime: "image/jpeg" }, `the reviewer's marked frame${marked.length > 1 ? ` ${k + 1}` : ""} of the LAST version (the red box shows what was wrong; the new clip must not repeat it)`)),
+    ...refs,
+  ];
+  return { refs, items, compare };
 }
 
 /**
  * One clip with the user's check rule: make it, check its frames against the references; on a fail make
  * it once more with the fix and keep the better of the two (flagged if neither passed).
  */
-async function checkedClip(ctx: Ctx, s: DirectorScript, refs: RefSet, u: ScriptShot, prompt: string, keyframe: Choice | null, prefix: string, boards: VideoImage[] = []): Promise<ClipOutput> {
+async function checkedClip(ctx: Ctx, s: DirectorScript, refs: RefSet, u: ScriptShot, prompt: string, keyframe: Choice | null, prefix: string, boards: VideoImage[] = [], review?: Review): Promise<ClipOutput> {
   const choiceKey = `${prefix}:clipchoice`;
   const done = stepOutput<ClipOutput>(ctx.runId, choiceKey);
   if (done) return done.output;
-  const c1 = await makeClip(ctx, s, refs, u, prompt, keyframe, `${prefix}:a1`, boards);
-  const k1 = await videoCheck(ctx, s, refs, u, c1, 1, prefix).catch(nonFatal);
+  const c1 = await makeClip(ctx, s, refs, u, prompt, keyframe, `${prefix}:a1`, boards, review);
+  const k1 = await videoCheck(ctx, s, refs, u, c1, 1, prefix, review).catch(nonFatal);
   let chosen: ClipOutput = c1;
   let check = k1;
-  let reason = !k1 ? "not checked (no frames or the check failed)" : k1.pass ? "passed the video check" : "failed the video check";
-  if (k1 && !k1.pass && ctx.cfg.maxRegenerations >= 1) {
+  let reason = !k1
+    ? "not checked (no frames or the check failed)"
+    : k1.pass
+      ? "passed the video check"
+      : ctx.cfg.retryVideo
+        ? "failed the video check"
+        : "failed the video check; no automatic re-take: review it and add a note to re-roll it";
+  // the user's rule (2026-12-08): a failed take is NOT re-made automatically; the human review decides
+  if (k1 && !k1.pass && ctx.cfg.retryVideo && ctx.cfg.maxRegenerations >= 1) {
     const fix = k1.fix || k1.items.filter((x) => !x.ok).map((x) => `${x.item}: ${x.note}`).join("\n");
-    const c2 = await makeClip(ctx, s, refs, u, prompt + P.fixLine(fix), keyframe, `${prefix}:a2`, boards).catch(nonFatal);
-    const k2 = c2 ? await videoCheck(ctx, s, refs, u, c2, 2, prefix).catch(nonFatal) : null;
-    const score = (k: typeof k1 | null) => (k ? k.items.filter((x) => x.ok).length : -1);
-    if (c2 && (k2?.pass || score(k2) > score(k1))) {
+    const c2 = await makeClip(ctx, s, refs, u, prompt + P.fixLine(fix), keyframe, `${prefix}:a2`, boards, review).catch(nonFatal);
+    const k2 = c2 ? await videoCheck(ctx, s, refs, u, c2, 2, prefix, review).catch(nonFatal) : null;
+    const better = pickTake(k1, k2);
+    if (c2 && better === 2) {
       chosen = c2;
       check = k2;
-      reason = k2?.pass ? "the regeneration passed the video check" : "both takes failed the video check; kept the regeneration (more items right)";
-    } else reason = c2 ? "both takes failed the video check; kept the first (more items right)" : "failed the video check; the regeneration failed";
+      reason = k2?.pass ? "the regeneration passed the video check" : `both takes failed the video check; kept the regeneration (${productOk(k2!.items) && !productOk(k1.items) ? "its product matches" : "more items right"})`;
+    } else reason = c2 ? `both takes failed the video check; kept the first (${k2 && productOk(k1.items) && !productOk(k2.items) ? "its product matches" : "more items right"})` : "failed the video check; the regeneration failed";
   }
-  const out: ClipOutput = { ...chosen, passed: !!check?.pass, flagged: !!check && !check.pass, reason, checkItems: check?.items ?? [] };
+  const productWrong = !!check && !productOk(check.items);
+  if (productWrong) reason = `the product does not match the reference photos; ${reason}`;
+  const out: ClipOutput = { ...chosen, passed: !!check?.pass, flagged: !!check && !check.pass, reason, checkItems: check?.items ?? [], productOk: check ? !productWrong : undefined };
   await step(ctx, { key: choiceKey, step: "clipchoice", item: u.id }, async () => ({ output: out }));
   return out;
 }
 
-/** The timed beats of one take (scene mode), written by the script model from the scene's shots. Code adds everything else. */
-async function scenePromptFor(ctx: Ctx, s: DirectorScript, sc: Scene): Promise<string> {
-  const shots = sc.shotIds.map((id) => s.shots.find((x) => x.id === id)!).filter(Boolean);
-  const prompt = P.scenePrompt(sc, shots, s, ctx.cfg.vendors.video, ctx.cfg.models.video, ctx.cfg.style);
-  const r = await step(ctx, { key: `sceneprompt:${sc.id}`, step: "breakdown", item: sc.id, vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt, estUsd: textEst(ctx, 3000, 800) }, (id) =>
-    structured(ctx, id, "director_sceneprompt", prompt, scenePromptSchema, [], { shotIds: sc.shotIds }),
-  );
-  // runs made before the beats-only prompt stored { videoPrompt } under the same step key
-  const out = r.output as { beats?: string; videoPrompt?: string };
-  return out.beats ?? out.videoPrompt ?? "";
+/**
+ * The storyboard panels a take gets besides its opening panel (the user's choice): the panels of its own later
+ * set-ups, then the last panel of the take before and the first panel of the take after, so the model knows
+ * what leads in and out. All are sketches and only a guide. The opening panel goes in separately as the guide.
+ */
+export function storyboardIds(s: DirectorScript, u: ScriptShot): { id: string; role: "later" | "previous" | "next" }[] {
+  const own = (u as Scene).shotIds ?? [u.id];
+  const first = s.shots.findIndex((x) => x.id === own[0]);
+  const last = s.shots.findIndex((x) => x.id === own[own.length - 1]);
+  return [
+    ...own.slice(1).map((id) => ({ id, role: "later" as const })),
+    ...(first > 0 ? [{ id: s.shots[first - 1].id, role: "previous" as const }] : []),
+    ...(last >= 0 && last < s.shots.length - 1 ? [{ id: s.shots[last + 1].id, role: "next" as const }] : []),
+  ];
 }
 
-/** The keyframes of a scene's other set-ups, as storyboard references for its take (none for single shots). */
 function storyboard(s: DirectorScript, u: ScriptShot, kf: (shotId: string) => Choice | undefined): VideoImage[] {
-  const ids = (u as Scene).shotIds?.slice(1) ?? [];
-  return ids
-    .map((id) => {
+  const n = s.shots.length;
+  return storyboardIds(s, u)
+    .map(({ id, role }) => {
       const k = kf(id);
-      const sh = s.shots.find((x) => x.id === id);
-      return k ? readImage(k, `storyboard: the set-up of ${id} (${sh?.camera.framing ?? ""}; ${sh?.blocking ?? ""})`) : null;
+      const at = s.shots.findIndex((x) => x.id === id) + 1;
+      const sh = s.shots[at - 1];
+      const what =
+        role === "later"
+          ? `later in this take, the set-up of ${id} (${sh?.camera.framing ?? ""})`
+          : role === "previous"
+            ? `the shot before this take (${id}); for flow only, not in this clip`
+            : `the shot after this take (${id}); for flow only, not in this clip`;
+      return k ? readImage(k, `storyboard sketch, panel ${at} of ${n}: ${what}`) : null;
     })
     .filter((x): x is VideoImage => !!x)
     .slice(0, 4);
 }
 
 /**
- * The prompt sent to the video model for one unit (shot or scene): the script model writes only the timed beats,
- * and assemblePrompt() copies the plan's fixed facts around them word for word. The footer (sound, real-time
- * speed, no dialogue) and the fix and note lines are added after.
+ * The prompt sent to the video model for one unit (shot or scene), written by code in the user's 7-part frame
+ * (assemble.ts). No model call: the timed beats come from the script's own actionSteps. makeClip fills in the
+ * REFERENCES section once the images to send are chosen; fix and note lines are added after.
  */
-async function unitPrompt(ctx: Ctx, s: DirectorScript, bd: Breakdown, refs: RefSet, u: ScriptShot): Promise<string> {
-  const sheets = refs.sheets;
-  const useCraftText = ctx.cfg.useCraftText !== false;
-  const vendor = ctx.cfg.vendors.video;
-  if ((u as Scene).shotIds) {
-    const shots = (u as Scene).shotIds.map((id) => s.shots.find((x) => x.id === id)!).filter(Boolean);
-    const beats = await scenePromptFor(ctx, s, u as Scene);
-    return P.videoPrompt(assemblePrompt(vendor, { script: s, shots, durationSec: u.durationSec, beats, sheets, useCraftText }), u, "");
-  }
-  const i = s.shots.findIndex((x) => x.id === u.id);
-  const plan = shotPlan(bd, u, i);
-  return P.videoPrompt(assemblePrompt(vendor, { script: s, shots: [u], durationSec: u.durationSec, beats: plan.videoPrompt, sheets, useCraftText }), u, plan.continuityOut);
+function unitPrompt(ctx: Ctx, s: DirectorScript, u: ScriptShot): string {
+  return takePrompt({ script: s, shots: unitShots(s, u), durationSec: u.durationSec, aspectRatio: ctx.brief.aspectRatio, style: ctx.cfg.style, cameraNote: ctx.brief.direction?.camera });
 }
 
-async function doVideos(ctx: Ctx, s: DirectorScript, bd: Breakdown, refs: RefSet, keyframes: Record<string, Choice>) {
+async function doVideos(ctx: Ctx, s: DirectorScript, refs: RefSet, keyframes: Record<string, Choice>) {
   const limit = pLimit(2);
   await settle(
     unitsOf(s, ctx.cfg).map((u) =>
       limit(async () => {
         if (currentClip(ctx.runId, u.id)) return; // already made (resume, or a run made before video checks)
-        return checkedClip(ctx, s, refs, u, await unitPrompt(ctx, s, bd, refs, u), keyframes[firstShotId(u)] ?? null, `video:${u.id}`, storyboard(s, u, (id) => keyframes[id]));
+        return checkedClip(ctx, s, refs, u, unitPrompt(ctx, s, u), keyframes[firstShotId(u)] ?? null, `video:${u.id}`, storyboard(s, u, (id) => keyframes[id]));
       }),
     ),
   );
@@ -722,6 +983,8 @@ export interface StitchOutput {
   path: string | null;
   transitions: string[];
   seconds: number;
+  /** the closing product shot: "added", "off" or "skipped: why" (absent on older runs) */
+  packshot?: string;
   endCard: string;
   error?: string;
   clips: { shotId: string; path: string }[];
@@ -823,19 +1086,29 @@ async function doStitch(ctx: Ctx, s: DirectorScript, version: number): Promise<S
     );
     if (!st) return { output: { path: null, transitions: [], seconds: 0, endCard: "skipped: no ffmpeg", error: "ffmpeg is not installed, so the clips could not be joined", clips: used } as StitchOutput };
     let finalPath = st.name;
+    // the closing product shot from the client's real photo (its time was taken out of the shots' budget when the run started)
+    let packshot = "off";
+    if (ctx.brief.packshot) {
+      try {
+        finalPath = await appendPackshot(finalPath, ctx.brief.packshot, s.grade ?? "neutral");
+        packshot = "added";
+      } catch (e) {
+        packshot = `skipped: ${(e as Error).message}`;
+      }
+    }
     let endCard = "off";
     const ec = ctx.brief.endCard;
     if (ec?.enabled) {
-      const text = ec.text?.trim() || s.tagline;
+      const text = endCardText(ec, s.tagline);
       try {
-        finalPath = await appendEndCard(st.name, { logoPath: ec.logo?.path ?? null, text, background: ec.background });
+        finalPath = await appendEndCard(finalPath, { logoPath: ec.logo?.path ?? null, text });
         endCard = "added";
       } catch (e) {
         endCard = `skipped: ${(e as Error).message}`;
       }
     }
-    addArtifact(id, "video_final", null, finalPath, "video/mp4", { transitions: st.transitions, endCard });
-    return { output: { path: finalPath, transitions: st.transitions, seconds: st.seconds, endCard, clips: used } as StitchOutput };
+    addArtifact(id, "video_final", null, finalPath, "video/mp4", { transitions: st.transitions, packshot, endCard });
+    return { output: { path: finalPath, transitions: st.transitions, seconds: st.seconds, packshot, endCard, clips: used } as StitchOutput };
   });
   if (r.output.path) setRun(ctx.runId, { finalPath: r.output.path });
   return r.output;
@@ -850,12 +1123,11 @@ function nextStitchVersion(runId: string): number {
 
 async function prepare(ctx: Ctx) {
   setPhase(ctx.runId, "script");
-  const script = await doScript(ctx);
+  // the reviewer's rewrites of shots (step 9) are laid over the stored script
+  const script = applyScriptEdits(await doScript(ctx), ctx.cfg.scriptEdits);
   setPhase(ctx.runId, "references");
   const refs = await doReferences(ctx, script);
-  setPhase(ctx.runId, "breakdown");
-  const bd = await doBreakdown(ctx, script, refs);
-  return { script, refs, bd };
+  return { script, refs };
 }
 
 function finish(runId: string, e: unknown) {
@@ -889,11 +1161,11 @@ function launch(runId: string, job: (ctx: Ctx) => Promise<void>): void {
 /** Starts (or resumes) a run. Finished steps are never redone. */
 export function startDirector(runId: string): void {
   launch(runId, async (ctx) => {
-    const { script, refs, bd } = await prepare(ctx);
+    const { script, refs } = await prepare(ctx);
     setPhase(ctx.runId, "keyframes");
-    const keyframes = await doKeyframes(ctx, script, bd, refs);
+    const keyframes = await doStoryboard(ctx, script, refs);
     setPhase(ctx.runId, "video");
-    await doVideos(ctx, script, bd, refs, keyframes);
+    await doVideos(ctx, script, refs, keyframes);
     setPhase(ctx.runId, "stitch");
     if (!stepOutput(ctx.runId, "stitch:1")) await doStitch(ctx, script, 1);
   });
@@ -917,29 +1189,140 @@ export type RerollMode = "keyframe" | "video" | "video-no-keyframe";
  * "video-no-keyframe" = new clip from the references only, no image calls (for a keyframe that is itself wrong).
  */
 export function rerollShot(runId: string, noteId: string, mode: RerollMode): void {
-  const db = getDb();
-  const note = db.select().from(directorNotes).where(eq(directorNotes.id, noteId)).get();
+  const note = getDb().select().from(directorNotes).where(eq(directorNotes.id, noteId)).get();
   if (!note || note.runId !== runId) throw new Error("Note not found");
+  rerollUnit(runId, note.shotId, mode, noteId);
+}
+
+/**
+ * Makes one scene (or shot) again from the script as it is now (with the reviewer's script edits) and re-stitches.
+ * Every open note of the scene goes into the same take (the pressed one always does); with no notes it is a
+ * re-roll for a rewritten script alone.
+ */
+export function rerollUnit(runId: string, unitId: string, mode: RerollMode, pressedNoteId?: string): void {
+  const db = getDb();
+  const ids = db
+    .select()
+    .from(directorNotes)
+    .where(and(eq(directorNotes.runId, runId), eq(directorNotes.shotId, unitId)))
+    .orderBy(directorNotes.createdAt)
+    .all()
+    .filter((n) => n.id === pressedNoteId || n.status === "open" || n.status === "failed")
+    .map((n) => n.id);
+  // the keys of this re-roll's steps: by the note when there is one (as before), else by the scene and the time
+  const tag = pressedNoteId ?? ids[0] ?? `${unitId}-${Date.now().toString(36)}`;
+  const mark = (status: string) => {
+    if (ids.length) db.update(directorNotes).set({ status }).where(inArray(directorNotes.id, ids)).run();
+  };
   launch(runId, async (ctx) => {
-    db.update(directorNotes).set({ status: "rerolling", rerollKey: `reroll:${noteId}` }).where(eq(directorNotes.id, noteId)).run();
+    if (ids.length) db.update(directorNotes).set({ status: "rerolling", rerollKey: `reroll:${tag}` }).where(inArray(directorNotes.id, ids)).run();
     try {
-      const { script, refs, bd } = await prepare(ctx);
+      const { script, refs } = await prepare(ctx);
       setPhase(ctx.runId, "review");
-      const unit = unitsOf(script, ctx.cfg).find((x) => x.id === note.shotId);
-      if (!unit) throw new Error(`${note.shotId} is not a shot or scene of this run`);
+      const unit = unitsOf(script, ctx.cfg).find((x) => x.id === unitId);
+      if (!unit) throw new Error(`${unitId} is not a shot or scene of this run`);
       const opener = firstShotId(unit);
       const i = script.shots.findIndex((x) => x.id === opener);
       const shot = script.shots[i];
-      const extra = P.noteLine(note.text);
+      // the notes as they are now (one may have been edited since the click)
+      const fresh = ids.length
+        ? db
+            .select()
+            .from(directorNotes)
+            .where(inArray(directorNotes.id, ids))
+            .orderBy(directorNotes.createdAt)
+            .all()
+            .map((n) => ({ id: n.id, text: n.text, detail: (JSON.parse(n.detail || "{}") ?? {}) as NoteDetail }))
+        : [];
+      const extra = fresh.length ? P.notesLine(fresh) : "";
+      const review = fresh.length ? reviewFor(ctx, fresh, unit.id) : undefined;
       let keyframe: Choice | null | undefined = mode === "video-no-keyframe" ? null : currentKeyframe(ctx.runId, opener);
-      if (mode === "keyframe" || keyframe === undefined) keyframe = await generateChecked(ctx, keyframeSpec(ctx, script, bd, refs, shot, i, `reroll:${noteId}:keyframe:${opener}`, extra));
-      await checkedClip(ctx, script, refs, unit, (await unitPrompt(ctx, script, bd, refs, unit)) + extra, keyframe, `reroll:${noteId}:video:${unit.id}`, storyboard(script, unit, (id) => currentKeyframe(ctx.runId, id)));
+      if (mode === "keyframe" || keyframe === undefined) keyframe = await generateChecked(ctx, panelSpec(ctx, script, refs, shot, i, `reroll:${tag}:keyframe:${opener}`, extra));
+      await checkedClip(ctx, script, refs, unit, unitPrompt(ctx, script, unit) + extra, keyframe, `reroll:${tag}:video:${unit.id}`, storyboard(script, unit, (id) => currentKeyframe(ctx.runId, id)), review);
       await doStitch(ctx, script, nextStitchVersion(ctx.runId));
-      db.update(directorNotes).set({ status: "rerolled" }).where(eq(directorNotes.id, noteId)).run();
+      mark("rerolled");
     } catch (e) {
-      db.update(directorNotes).set({ status: "failed" }).where(eq(directorNotes.id, noteId)).run();
+      mark("failed");
       throw e;
     }
+  });
+}
+
+/**
+ * Step 9, "Rewrite with the director": one short call rewrites the steps (and people) of one scene whose take failed
+ * because of its script, from the reviewer's open notes on it, the video check's failed items and the reviewer's own
+ * words. The answer is saved straight into the run's script edits (DirectorConfig.scriptEdits); the director's
+ * own version stays, so the reviewer can go back to it. No image or video is made.
+ */
+export function rewriteScene(runId: string, unitId: string, ask: string): void {
+  launch(runId, async (ctx) => {
+    setPhase(ctx.runId, "review");
+    const raw = await doScript(ctx);
+    const script = applyScriptEdits(raw, ctx.cfg.scriptEdits);
+    const unit = unitsOf(script, ctx.cfg).find((x) => x.id === unitId);
+    if (!unit) throw new Error(`${unitId} is not a scene of this run`);
+    const shotIds = (unit as Scene).shotIds ?? [unit.id];
+    const shots = shotIds.map((id) => script.shots.find((x) => x.id === id)).filter((x): x is ScriptShot => !!x);
+    const first = script.shots.findIndex((x) => x.id === shotIds[0]);
+    const last = script.shots.findIndex((x) => x.id === shotIds.at(-1));
+    const before = script.shots[first - 1];
+    const after = script.shots[last + 1];
+    const name = (id: string) => script.characters.find((c) => c.id === id)?.name ?? id;
+    const db = getDb();
+    const notes = db
+      .select()
+      .from(directorNotes)
+      .where(and(eq(directorNotes.runId, ctx.runId), eq(directorNotes.shotId, unitId)))
+      .orderBy(directorNotes.createdAt)
+      .all()
+      .filter((n) => n.status === "open" || n.status === "failed")
+      .map((n) => ({ id: n.id, text: n.text, detail: (JSON.parse(n.detail || "{}") ?? {}) as NoteDetail }));
+    // the failed items of the scene's latest video check
+    const check = db
+      .select()
+      .from(directorSteps)
+      .where(and(eq(directorSteps.runId, ctx.runId), eq(directorSteps.step, "videocheck"), eq(directorSteps.item, unitId), eq(directorSteps.status, "success")))
+      .orderBy(desc(directorSteps.finishedAt))
+      .get();
+    const failed = ((JSON.parse(check?.output ?? "null") as CheckResult | null)?.items ?? [])
+      .filter((x) => !x.ok)
+      .map((x) => clipWords(`${x.item}${x.note ? ` (${x.note})` : ""}`, 40))
+      .slice(0, 8);
+    const prompt = P.sceneFixPrompt({
+      sceneId: unitId,
+      logline: script.logline,
+      characters: script.characters.map((c) => ({ id: c.id, name: c.name, role: c.role })),
+      shots: shots.map((sh) => ({ id: sh.id, screenSec: sh.screenSec, framing: sh.camera.framing, people: sh.characterIds.map(name), startState: sh.startState, endState: sh.endState, steps: sh.actionSteps })),
+      before: before ? { id: before.id, endState: before.endState } : undefined,
+      after: after ? { id: after.id, startState: after.startState } : undefined,
+      notes: notes.map((n) => ({ text: n.text, where: P.noteWhere(n.detail) })),
+      failed,
+      ask: ask.slice(0, 1000),
+    });
+    const n = db.select().from(directorSteps).where(and(eq(directorSteps.runId, ctx.runId), eq(directorSteps.step, "scriptfix"), eq(directorSteps.item, unitId))).all().length + 1;
+    const mockCtx = { scene: { shots: shots.map((sh) => ({ id: sh.id, steps: sh.actionSteps, characterIds: sh.characterIds })), notes: notes.length } };
+    const r = await step(ctx, { key: `scriptfix:${unitId}:${n}`, step: "scriptfix", item: unitId, attempt: n, vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt, estUsd: textEst(ctx, 5000, 2500) }, (id) =>
+      structured(ctx, id, "director_scenefix", prompt, sceneFixWireSchema, [], mockCtx),
+    );
+    // the answer, saved over the run's edits (only the scene's own shots; timing stays)
+    const run = db.select().from(directorRuns).where(eq(directorRuns.id, ctx.runId)).get()!;
+    const cfg = JSON.parse(run.config) as DirectorConfig;
+    const edits = { ...(cfg.scriptEdits ?? {}) };
+    const notesUsed = [...new Set(r.output.notesUsed)].filter((k) => k >= 1 && k <= notes.length).map((k) => notes[k - 1].id);
+    let changed = 0;
+    for (const sh of r.output.shots) {
+      if (!shotIds.includes(sh.id)) continue;
+      const steps = sh.actionSteps
+        .map(parseStep)
+        .filter((x): x is NonNullable<typeof x> => !!x)
+        .map((x) => ({ sec: Math.min(10, Math.max(0.5, Math.round(x.sec * 10) / 10)), what: x.what.replace(/\s+/g, " ").slice(0, 400) }))
+        .slice(0, 10);
+      if (!steps.length) continue;
+      edits[sh.id] = { actionSteps: steps, characterIds: castFromSteps(script.characters, steps, sh.characterIds), editedAt: Date.now(), by: "director", summary: r.output.summary.slice(0, 600), notesUsed };
+      changed++;
+    }
+    if (!changed) throw new Error("The director's rewrite had no usable steps; nothing was changed");
+    db.update(directorRuns).set({ config: JSON.stringify({ ...cfg, scriptEdits: edits }) }).where(eq(directorRuns.id, ctx.runId)).run();
   });
 }
 

@@ -2,15 +2,16 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
-import { BarChart3, Clapperboard, FileText, Film, FlaskConical, GitBranch, Home, Menu, Settings, Swords, Trophy, X } from "lucide-react";
+import { BarChart3, Clapperboard, FileText, Film, FlaskConical, GitBranch, Home, Menu, Scissors, Settings, Swords, Trophy, X } from "lucide-react";
 
-type NavLink = { href: string; label: string; icon: typeof Home };
+type NavLink = { href: string; label: string; icon: typeof Home; /** shown indented, under the link above it */ sub?: boolean };
 const SECTIONS: { title?: string; links: NavLink[] }[] = [
   {
     links: [
       { href: "/", label: "Dashboard", icon: Home },
       { href: "/briefs", label: "Briefs", icon: FileText },
       { href: "/director", label: "Director pipeline", icon: Film },
+      { href: "/editor", label: "Video editor", icon: Scissors, sub: true },
     ],
   },
   {
@@ -35,7 +36,7 @@ function NavList({ onNavigate }: { onNavigate?: () => void }) {
       {SECTIONS.map((sec, si) => (
         <div key={si} className={si ? "mt-3 flex flex-col gap-1 border-t border-line pt-3" : "flex flex-col gap-1"}>
           {sec.title && <div className="px-3 pb-1 text-[11px] font-medium uppercase tracking-wide text-slate-500">{sec.title}</div>}
-      {sec.links.map(({ href, label, icon: Icon }) => {
+      {sec.links.map(({ href, label, icon: Icon, sub }) => {
         const active = href === "/" ? path === "/" : path.startsWith(href);
         return (
           <Link
@@ -43,7 +44,7 @@ function NavList({ onNavigate }: { onNavigate?: () => void }) {
             href={href}
             onClick={onNavigate}
             aria-current={active ? "page" : undefined}
-            className={`flex items-center gap-3 rounded-lg px-3 py-2 text-sm transition ${active ? "bg-accent/15 text-accent" : "text-slate-300 hover:bg-panel2 hover:text-white"}`}
+            className={`flex items-center gap-3 rounded-lg px-3 py-2 text-sm transition ${sub ? "ml-5 py-1.5" : ""} ${active ? "bg-accent/15 text-accent" : "text-slate-300 hover:bg-panel2 hover:text-white"}`}
           >
             <Icon size={16} />
             {label}

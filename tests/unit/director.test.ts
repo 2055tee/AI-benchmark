@@ -87,9 +87,12 @@ describe("Director pipeline: helpers", () => {
   it("video ladder drops images of people before giving up on images", () => {
     const img = (label: string) => ({ bytes: Buffer.from(""), mime: "image/png", label });
     const l = videoLadder(img("kf"), [img("person")], [img("product")]);
-    expect(l.map((x) => x.label)).toEqual(["keyframe as first frame", "people + product references", "references without people", "text only"]);
-    expect(l[2].references.map((r) => r.label)).toEqual(["product"]);
-    expect(l[2].needsIdentityText).toBe(true);
+    expect(l.map((x) => x.label)).toEqual(["references + keyframe as a guide", "references without people", "text only"]);
+    // the keyframe is a guide among the references, never the forced first frame
+    expect(l.every((x) => !("firstFrame" in x))).toBe(true);
+    expect(l[0].references.map((r) => r.label)).toEqual(["kf", "product", "person"]);
+    expect(l[1].references.map((r) => r.label)).toEqual(["product"]);
+    expect(l[1].needsIdentityText).toBe(true);
   });
 
   it("estimate covers script, checks, images and video", () => {
@@ -165,6 +168,52 @@ describe("Director pipeline: full mock run", () => {
     expect(after.stitches.length).toBe(before.stitches.length + 1);
   });
 
+  it("an open note can be edited, and the re-roll uses the edited text; a note that made a take cannot change", async () => {
+    const { updateNote } = await import("@/lib/director/service");
+    const shot = directorSnapshot(runId)!.shots[0].shot.id;
+    const { id: noteId } = addNote(runId, { shotId: shot, text: "the girl takes it out of thin air" });
+    expect(() => updateNote(runId, noteId, "   ")).toThrow(/Write what should change/);
+    updateNote(runId, noteId, "Mai takes the second bottle from the fridge with her right hand");
+    expect(directorSnapshot(runId)!.notes.find((n) => n.id === noteId)?.text).toBe("Mai takes the second bottle from the fridge with her right hand");
+    rerollFromNote(runId, noteId, "video");
+    await waitIdle(runId);
+    const after = directorSnapshot(runId)!;
+    const prompts = after.shots[0].videos.filter((v) => v.reroll).map((v) => v.prompt ?? "");
+    expect(prompts.some((p) => p.includes("Mai takes the second bottle from the fridge"))).toBe(true);
+    expect(prompts.some((p) => p.includes("thin air"))).toBe(false);
+    expect(() => updateNote(runId, noteId, "something else")).toThrow(/already made a take/);
+    expect(() => updateNote(runId, "nope", "x")).toThrow(/Note not found/);
+  });
+
+  it("all open notes of one scene go into one re-roll, together; another scene's note waits", async () => {
+    const before = directorSnapshot(runId)!;
+    const [a, b] = [before.shots[0].shot.id, before.shots[1].shot.id];
+    const n1 = addNote(runId, { shotId: a, text: "Mai takes the bottle from the fridge" }).id;
+    const n2 = addNote(runId, { shotId: a, text: "Lay the opener down on the table" }).id;
+    const other = addNote(runId, { shotId: b, text: "A note on another scene" }).id;
+    const videosBefore = before.shots[0].videos.filter((v) => v.reroll).length;
+    rerollFromNote(runId, n2, "video");
+    await waitIdle(runId);
+    const after = directorSnapshot(runId)!;
+    const status = (id: string) => after.notes.find((n) => n.id === id)?.status;
+    expect([status(n1), status(n2), status(other)]).toEqual(["rerolled", "rerolled", "open"]);
+    // one new take for the scene, carrying both notes as a numbered list
+    const rerolls = after.shots[0].videos.filter((v) => v.reroll);
+    expect(rerolls.length).toBe(videosBefore + 1);
+    const prompt = rerolls.at(-1)!.prompt ?? "";
+    expect(prompt).toContain("HUMAN REVIEWER'S NOTES ON THE LAST VERSION OF THIS SHOT (fix all of them)");
+    expect(prompt).toContain("1. Mai takes the bottle from the fridge");
+    expect(prompt).toContain("2. Lay the opener down on the table");
+    expect(prompt).not.toContain("A note on another scene");
+    const { getDb } = await import("@/lib/db/client");
+    const { directorSteps } = await import("@/lib/db/schema");
+    const { eq } = await import("drizzle-orm");
+    const check = getDb().select().from(directorSteps).where(eq(directorSteps.runId, runId)).all().find((x) => x.step === "videocheck" && x.key.startsWith(`reroll:${n2}`))!;
+    expect(check.prompt?.match(/REVIEWER'S FIX/g)).toHaveLength(2);
+    const { deleteNote } = await import("@/lib/director/service");
+    deleteNote(runId, other);
+  });
+
   it("has no spend cap: a tiny runCapUsd is ignored, spend is still tracked, and resume never repeats a finished step", async () => {
     const id = createDirectorRun({ briefId, vendors: { ...VENDORS }, runCapUsd: 0.5 }).runId;
     await waitIdle(id);
@@ -183,7 +232,7 @@ describe("Director pipeline: full mock run", () => {
 });
 
 describe("Director pipeline: video-model re-run", () => {
-  it("reuses script, references and keyframes at $0 and only makes a new breakdown and clips", async () => {
+  it("reuses script, references and keyframes at $0 and only makes new clips", async () => {
     const { rerunWithVideo } = await import("@/lib/director/service");
     const src = createDirectorRun({ briefId, vendors: { ...VENDORS }, runCapUsd: 50 }).runId;
     await waitIdle(src);
@@ -196,13 +245,13 @@ describe("Director pipeline: video-model re-run", () => {
     expect(b.script).toEqual(a.script);
     expect(b.shots.map((s) => s.keyframe?.choice?.path)).toEqual(a.shots.map((s) => s.keyframe?.choice?.path));
     const paid = b.steps.filter((s) => s.costUsd > 0).map((s) => s.step);
-    expect(new Set(paid)).toEqual(new Set(["breakdown", "video", "videocheck", "edit"]));
+    expect(new Set(paid)).toEqual(new Set(["video", "videocheck", "edit"]));
     expect(b.shots.every((s) => s.currentClip?.path && s.currentClip.path !== a.shots.find((x) => x.shot.id === s.shot.id)?.currentClip?.path)).toBe(true);
   });
 });
 
 describe("Director pipeline: product and packaging consistency", () => {
-  it("keyframe checks compare against the approved references and check the packaging", async () => {
+  it("the storyboard sheet is checked against the approved references and cut into one panel per shot", async () => {
     const { getDb } = await import("@/lib/db/client");
     const { directorSteps } = await import("@/lib/db/schema");
     const { and, eq, like } = await import("drizzle-orm");
@@ -214,11 +263,19 @@ describe("Director pipeline: product and packaging consistency", () => {
     const check = getDb()
       .select()
       .from(directorSteps)
-      .where(and(eq(directorSteps.runId, id), like(directorSteps.key, `keyframe:${productShot.id}:check:1`)))
+      .where(and(eq(directorSteps.runId, id), like(directorSteps.key, "keyframe:board:1:check:1")))
       .get()!;
     expect(check.prompt).toContain("APPROVED references");
     expect(check.prompt).toContain("the product:");
-    expect(check.prompt).toContain("Every package of the product shown is the real packaging");
+    expect(check.prompt).toContain(`(${productShot.id})`);
+    // one image call for the whole ad, and every shot gets its own panel from it
+    const sheetCalls = snap.steps.filter((x) => x.key.startsWith("keyframe:board:1:image:")).length;
+    expect(sheetCalls).toBeGreaterThanOrEqual(1);
+    expect(snap.steps.filter((x) => x.step === "keyframe" && !x.key.startsWith("keyframe:board:")).length).toBe(0);
+    const panels = snap.shots.map((s: any) => s.keyframe?.choice);
+    expect(panels.every((c: any) => c?.source === "storyboard" && c.path)).toBe(true);
+    // mock images are SVG, which ffmpeg cannot cut: then every shot falls back to the whole sheet (real images are cut)
+    expect((snap as any).storyboard[0].choice.path).toBeTruthy();
   });
 });
 
@@ -239,6 +296,70 @@ describe("Director pipeline: video-only re-roll without the keyframe", () => {
     const imageCalls = (s: typeof after) => s.steps.filter((x) => x.step === "keyframe" || x.step === "reference").length;
     expect(imageCalls(after)).toBe(imageCalls(before));
     expect(after.stitches.length).toBe(before.stitches.length + 1);
+  });
+});
+
+describe("Director pipeline: scene review (moment, box, reference image)", () => {
+  it("a note pins a moment and a box in the scene's clip; the redo prompt, the references and the check all use it", async () => {
+    const { saveMedia } = await import("@/lib/media");
+    const id = createDirectorRun({ briefId, vendors: { script: "anthropic", image: "openai", video: "gemini" }, runCapUsd: 50 }).runId;
+    await waitIdle(id);
+    const before = directorSnapshot(id)!;
+    const unit = before.shots[0];
+    // a 1x1 PNG stands in for the correct product photo
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+    const refPath = saveMedia(png, "image/png");
+    const { id: noteId } = addNote(id, {
+      shotId: unit.shot.id,
+      text: "The label is wrong",
+      clipPath: unit.currentClip!.path,
+      clipTimeSec: 1.2,
+      box: { x: 0.05, y: 0.05, w: 0.2, h: 0.2 },
+      ref: { path: refPath, mime: "image/png", label: "the product", scope: "all" },
+    });
+    const note = directorSnapshot(id)!.notes.find((n: any) => n.id === noteId)!;
+    expect(note.detail.clipTimeSec).toBe(1.2);
+    expect(note.detail.ref?.scope).toBe("all");
+    if (findFfmpeg()) expect(note.detail.framePath).toBeTruthy();
+    // opened with "Go to" and moved: a new moment and box redraw the marked frame; the clip and the reference stay
+    const { updateNote } = await import("@/lib/director/service");
+    updateNote(id, noteId, { text: "The label is wrong", clipTimeSec: 0.7, timeSec: 0.7, box: { x: 0.6, y: 0.05, w: 0.3, h: 0.3 } });
+    const moved = directorSnapshot(id)!.notes.find((n: any) => n.id === noteId)!;
+    expect(moved.detail).toMatchObject({ clipTimeSec: 0.7, clipPath: unit.currentClip!.path, box: { x: 0.6 }, ref: { scope: "all" } });
+    if (findFfmpeg()) expect(moved.detail.framePath).not.toBe(note.detail.framePath);
+    updateNote(id, noteId, { text: "The label is wrong", clipTimeSec: 1.2, timeSec: 1.2, box: { x: 0.05, y: 0.05, w: 0.2, h: 0.2 } });
+    rerollFromNote(id, noteId, "video");
+    await waitIdle(id);
+    const after = directorSnapshot(id)!;
+    expect(after.run.status).toBe("completed");
+    const re = after.shots[0].videos.find((v) => v.reroll && v.status === "success")!;
+    expect(re.prompt).toContain("the problem was at 1.2 s of the clip, in the upper left of the frame");
+    const { getDb } = await import("@/lib/db/client");
+    const { directorSteps, artifacts } = await import("@/lib/db/schema");
+    const { eq } = await import("drizzle-orm");
+    const checks = getDb().select().from(directorSteps).where(eq(directorSteps.runId, id)).all().filter((x) => x.step === "videocheck" && x.key.startsWith(`reroll:${noteId}`));
+    expect(checks.length).toBeGreaterThan(0);
+    expect(checks[0].prompt).toContain("REVIEWER'S FIX");
+    const step = getDb().select().from(directorSteps).where(eq(directorSteps.key, re.key)).get()!;
+    const art = getDb().select().from(artifacts).where(eq(artifacts.nodeId, step.id)).get();
+    expect(art).toBeTruthy();
+  });
+
+  it("reviewer images: the scene's own, plus every-scene ones, newest first, at most two", async () => {
+    const { reviewerRefs } = await import("@/lib/director/runner");
+    const P = await import("@/lib/director/prompts");
+    const r = (path: string, scope: "scene" | "all") => ({ path, mime: "image/png", label: "the product", scope });
+    const notes = [
+      { shotId: "s1", createdAt: 1, detail: { ref: r("a", "scene") } },
+      { shotId: "s2", createdAt: 2, detail: { ref: r("b", "scene") } },
+      { shotId: "s3", createdAt: 3, detail: { ref: r("c", "all") } },
+      { shotId: "s1", createdAt: 4, detail: {} },
+    ];
+    expect(reviewerRefs(notes, "s1").map((x) => x.path)).toEqual(["c", "a"]);
+    expect(reviewerRefs(notes, "s2").map((x) => x.path)).toEqual(["c", "b"]);
+    expect(reviewerRefs(notes, "s9").map((x) => x.path)).toEqual(["c"]);
+    expect(P.boxWhere({ x: 0.7, y: 0.75, w: 0.1, h: 0.1 })).toBe("the lower right of the frame (a small area)");
+    expect(P.boxWhere({ x: 0.3, y: 0.3, w: 0.4, h: 0.4 })).toBe("the centre of the frame (a medium area)");
   });
 });
 
@@ -269,11 +390,14 @@ describe("Director pipeline: scenes (one continuous take per scene)", () => {
     const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
     const s = normalizeScript(raw, { min: 4, max: 10 });
     s.shots.forEach((sh, i) => Object.assign(sh, { locationId: i < 3 ? "l1" : "l2", screenSec: 2, cutToNext: i === s.shots.length - 1 ? "none" : "cut_on_action" }));
-    s.locations.push({ id: "l2", name: "balcony", description: "small balcony", timeOfDay: "morning", layout: "railing at the front", lighting: "soft daylight" });
+    s.locations.push({ id: "l2", name: "balcony", description: "small balcony", timeOfDay: "morning", layout: "railing at the front", lighting: "soft daylight", spots: [] });
+    s.shots.forEach((sh) => (sh.spotId = ""));
     const sc = scenesOf(s, { min: 4, max: 15 });
-    expect(sc.map((x) => x.shotIds)).toEqual([s.shots.slice(0, 3).map((x) => x.id), s.shots.slice(3).map((x) => x.id)]);
-    expect(sc[0].durationSec).toBe(7);
-    expect(sc[0].cutToNext).toBe(s.shots[2].cutToNext);
+    // a new place starts a take, and one take films at most 2 shots (2026-12-08)
+    const ids = s.shots.map((x) => x.id);
+    expect(sc.map((x) => x.shotIds)).toEqual([ids.slice(0, 2), ids.slice(2, 3), ids.slice(3, 5), ids.slice(5)]);
+    expect(sc[0].durationSec).toBe(5);
+    expect(sc[0].cutToNext).toBe(s.shots[1].cutToNext);
     // a take longer than the model allows is split
     expect(scenesOf(s, { min: 4, max: 6 }).length).toBeGreaterThan(2);
   });
@@ -293,9 +417,78 @@ describe("Director pipeline: scenes (one continuous take per scene)", () => {
       expect(u.videoChecks.length).toBeGreaterThan(0);
     }
     // every camera set-up has a checked keyframe (the first of each scene is the take's first frame)
-    const keyframed = snap.steps.filter((x) => x.step === "choice" && /^keyframe:/.test(x.key)).length;
+    const keyframed = snap.steps.filter((x) => x.step === "choice" && /^keyframe:(?!board:)/.test(x.key)).length;
     expect(keyframed).toBe(snap.script!.shots.length);
     expect(snap.stitches.at(-1)!.output!.clips.length).toBe(snap.shots.length);
+  });
+
+  it("the reviewer rewrites a scene's script: steps and people change, timing and scene ids stay, the re-roll uses it", async () => {
+    const { editSceneScript, revertSceneScript, rerollScene } = await import("@/lib/director/service");
+    const id = createDirectorRun({ briefId, vendors: { script: "anthropic", image: "openai", video: "gemini" }, runCapUsd: 50 }).runId;
+    await waitIdle(id);
+    const before = directorSnapshot(id)!;
+    const unit = before.shots[0];
+    const shotId = unit.scene!.shotIds[0];
+    const shot = before.script!.shots.find((x) => x.id === shotId)!;
+    const other = before.script!.characters.find((c) => !shot.characterIds.includes(c.id));
+    const steps = [
+      { sec: 1.5, what: "She takes one bottle from the shelf with her right hand" },
+      { sec: 1.5, what: other ? `${other.name} pushes the door shut with the back of the free hand` : "She pushes the door shut with the back of her free hand" },
+    ];
+    editSceneScript(id, unit.shot.id, [{ id: shotId, actionSteps: steps, characterIds: shot.characterIds }]);
+    const after = directorSnapshot(id)!;
+    const edited = after.script!.shots.find((x) => x.id === shotId)!;
+    expect(edited.actionSteps.map((x) => x.what)).toEqual(steps.map((x) => x.what));
+    // the action text is rebuilt from the steps; timing is untouched, so the scenes keep their ids and lengths
+    expect(edited.action).toContain("She takes one bottle from the shelf with her right hand");
+    expect(edited.screenSec).toBe(shot.screenSec);
+    expect(after.shots.map((u) => [u.shot.id, u.shot.screenSec])).toEqual(before.shots.map((u) => [u.shot.id, u.shot.screenSec]));
+    // someone named in a step joins the shot, so their reference image goes with the take
+    if (other) expect(edited.characterIds).toContain(other.id);
+    expect(after.scriptOriginal[shotId].actionSteps).toEqual(shot.actionSteps);
+    // a re-roll with no notes: a new panel and a new clip from the rewritten script
+    rerollScene(id, unit.shot.id, "keyframe");
+    await waitIdle(id);
+    const rolled = directorSnapshot(id)!;
+    expect(rolled.run.status).toBe("completed");
+    const take = rolled.shots[0].videos.filter((v) => v.reroll && v.status === "success").at(-1)!;
+    expect(take.prompt).toContain("She takes one bottle from the shelf with her right hand");
+    expect(take.prompt).not.toContain("HUMAN REVIEWER");
+    expect(rolled.steps.some((x) => x.key.startsWith(`reroll:${unit.shot.id}-`) && x.key.includes(":keyframe:"))).toBe(true);
+    expect(rolled.stitches.length).toBe(before.stitches.length + 1);
+    // back to the director's version
+    revertSceneScript(id, unit.shot.id);
+    const back = directorSnapshot(id)!;
+    expect(back.script!.shots.find((x) => x.id === shotId)!.actionSteps).toEqual(shot.actionSteps);
+    expect(back.scriptOriginal).toEqual({});
+    expect(() => editSceneScript(id, unit.shot.id, [{ id: "nope", actionSteps: steps, characterIds: [] }])).toThrow(/not a shot of/);
+
+    // "Rewrite with the director": one call from the scene's notes, the failed checks and the reviewer's words; saved straight into the script
+    const { rewriteSceneScript } = await import("@/lib/director/service");
+    const noteId = addNote(id, { shotId: unit.shot.id, text: "She holds too many bottles in one hand" }).id;
+    const videosBefore = directorSnapshot(id)!.shots[0].videos.length;
+    rewriteSceneScript(id, unit.shot.id, "Keep it simple for the hands");
+    await waitIdle(id);
+    const fixed = directorSnapshot(id)!;
+    expect(fixed.run.status).toBe("completed");
+    const edit = fixed.run.config.scriptEdits![shotId];
+    expect(edit.by).toBe("director");
+    expect(edit.summary).toBeTruthy();
+    expect(edit.notesUsed).toEqual([noteId]);
+    expect(fixed.script!.shots.find((x) => x.id === shotId)!.actionSteps[0].what).toContain("one object in each hand");
+    // timing and scenes unchanged; no image or video was made; the call is recorded with its prompt
+    expect(fixed.shots.map((u) => [u.shot.id, u.shot.screenSec])).toEqual(before.shots.map((u) => [u.shot.id, u.shot.screenSec]));
+    expect(fixed.shots[0].videos.length).toBe(videosBefore);
+    const { getDb } = await import("@/lib/db/client");
+    const { directorSteps } = await import("@/lib/db/schema");
+    const { eq } = await import("drizzle-orm");
+    const call = getDb().select().from(directorSteps).where(eq(directorSteps.runId, id)).all().find((x) => x.key === `scriptfix:${unit.shot.id}:1`)!;
+    expect(call.status).toBe("success");
+    expect(call.prompt).toContain("She holds too many bottles in one hand");
+    expect(call.prompt).toContain("Keep it simple for the hands");
+    expect(call.prompt).toContain("one object per hand");
+    // the note itself is left as the reviewer wrote it
+    expect(fixed.notes.find((n) => n.id === noteId)!.status).toBe("open");
   });
 });
 
@@ -330,18 +523,26 @@ describe("Director pipeline: realism and specific direction", () => {
     const text = P.scriptPrompt(brief, "realistic", { min: 4, max: 10 }, { product: 0, characters: 0, locations: 0 });
     expect(text).toContain("REALISM");
     expect(text).toMatch(/always on clean surfaces/);
-    expect(text).toContain("BE SUPER SPECIFIC");
-    expect(text).toMatch(/performance, blocking, camera/);
+    expect(text).toContain("WRITE SHORT AND CONCRETE");
+    expect(text).toMatch(/action, blocking, camera/);
+    expect(text).not.toMatch(/actingTask|inFrame|productLook|cutBridge/);
   });
 
-  it("keyframe and video checks verify the acting and realism", async () => {
-    const { keyframeChecklist, videoChecklist } = await import("@/lib/director/script");
-    const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
-    const s = normalizeScript(raw, { min: 4, max: 10 });
-    const sh = s.shots.find((x) => x.characterIds.length && x.performance)!;
-    expect(keyframeChecklist(s, sh, "realistic").join("\n")).toMatch(/Expressions and body language read as written/);
-    expect(videoChecklist(s, sh, "realistic").join("\n")).toMatch(/acting reads clearly and naturally/);
-    expect(videoChecklist(s, sh, "realistic").join("\n")).toMatch(/food never on bare ground/);
+  it("the video check asks what a viewer sees: the people, every beat, the product, no glitches, the brief's never-rules", async () => {
+    const { videoChecklist } = await import("@/lib/director/script");
+    const s = normalizeScript(mockScript({ durationSec: 12, range: { min: 4, max: 10 } }), { min: 4, max: 10 });
+    const sh = s.shots.find((x) => x.characterIds.length && x.actionSteps.length)!;
+    const items = videoChecklist(s, sh, "realistic");
+    const text = items.join("\n");
+    expect(text).toMatch(/Maya looks like their reference image/);
+    expect(text).toMatch(/nobody else in the action, nobody twice/);
+    expect(items.filter((x) => x.startsWith("Happens on screen")).length).toBeGreaterThanOrEqual(1);
+    expect(text).toMatch(/No glitches/);
+    expect(text).toContain("Never shown: a bottle held by the neck");
+    // no set trivia: the floor plan and the acting notes are not checked
+    expect(text).not.toContain(s.locations[0].layout);
+    expect(text).not.toMatch(/acting reads|floor plan/);
+    for (const x of items) expect(x.split(/\s+/).length).toBeLessThanOrEqual(45);
   });
 });
 
@@ -358,6 +559,86 @@ describe("Director pipeline: fewer beats, fully played", () => {
     const fixed = enforceTiming(s, { min: 4, max: 10 }, { max: 12 });
     expect(fixed.shots.reduce((a, x) => a + x.screenSec, 0)).toBeLessThanOrEqual(12);
     expect(fixed.shots.every((x) => x.durationSec >= x.editIn + x.screenSec - 1e-9)).toBe(true);
+    // the actions alone (4.5 s each) are longer than 12 s, so shots had to be cut below their action and are reported
+    expect(fixed.squeezed.length).toBeGreaterThan(0);
+  });
+
+  it("asks for a margin over the action time, and flags an action whose timestamps run past what is shown", async () => {
+    const { timingIssues, lastActionTime, actionNeed } = await import("@/lib/director/script");
+    expect(actionNeed({ actionSec: 3, durationSec: 6 })).toBe(3.6);
+    expect(lastActionTime("0-1.5 s: she walks in at 5 km/h; 2.0-4.5s: she bites")).toBe(4.5);
+    expect(lastActionTime("she turns 90 degrees")).toBe(0);
+    const s = normalizeScript(mockScript({ durationSec: 12, range: { min: 4, max: 10 } }), { min: 4, max: 10 });
+    const sh = s.shots[0];
+    // 3 s of action on 3 s of screen: no room for a slow video model
+    Object.assign(sh, { actionSec: 3, screenSec: 3, editIn: 0, durationSec: 8, action: "0-1 s: she reaches; 1-6.5 s: she lifts the cup and drinks" });
+    const issues = timingIssues(s, { max: 30, min: 0 });
+    expect(issues.some((x) => x.startsWith(`${sh.id} is on screen 3 s`) && /3.6 s on screen/.test(x))).toBe(true);
+    expect(issues.some((x) => x.includes(`runs to 6.5 s of its clip`))).toBe(true);
+  });
+
+  it("fits the limit by trimming the time above each action first, and squeezes nothing when that is enough", async () => {
+    const { fitAboveFloors } = await import("@/lib/director/script");
+    // 3 shots of 5 s with 3 s of action each, into 12 s: 3 s of slack is taken, no action is cut
+    const r = fitAboveFloors([5, 5, 5], [3, 3, 3], 12);
+    expect(r.squeezed).toEqual([]);
+    expect(r.lens.every((l) => l >= 3 - 1e-9)).toBe(true);
+    expect(r.lens.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(12 + 1e-9);
+    // a shot with no slack keeps its whole length while another gives up its slack
+    const r2 = fitAboveFloors([3, 7], [3, 3], 8);
+    expect(r2.lens[0]).toBe(3);
+    expect(r2.squeezed).toEqual([]);
+    // actions alone over the cap: squeezed and reported
+    expect(fitAboveFloors([4, 4], [4, 4], 6).squeezed).toEqual([0, 1]);
+  });
+
+  it("the closing product shot takes its 2 s out of the shots' budget", async () => {
+    const { adBudget } = await import("@/lib/director/script");
+    const P = await import("@/lib/director/prompts");
+    expect(adBudget({ durationSec: 15, endCard: { enabled: true }, packshot: { path: "p.jpg", mime: "image/jpeg" } })).toEqual({ max: 10.5, min: 8.5 });
+    const brief = { ...listBriefs()[0], durationSec: 15, endCard: { enabled: true, logo: null, text: "", logoOnly: false, background: "#ffffff" }, packshot: { path: "p.jpg", mime: "image/jpeg" } };
+    const text = P.scriptPrompt(brief, "realistic", { min: 4, max: 10 }, { product: 0, characters: 0, locations: 0 });
+    expect(text).toContain("CLOSING PRODUCT SHOT");
+    expect(text).toMatch(/a 2 s closing product shot and a 2.5 s logo end card are added after your shots/);
+  });
+
+  it("a wrong product loses: between two failed takes the one whose product matches is kept", async () => {
+    const { pickTake } = await import("@/lib/director/runner");
+    const { PRODUCT_TAG } = await import("@/lib/director/script");
+    const k = (productOk: boolean, others: number) => ({
+      pass: false,
+      items: [{ item: `${PRODUCT_TAG}matches`, ok: productOk, note: "" }, ...Array.from({ length: 4 }, (_, i) => ({ item: `x${i}`, ok: i < others, note: "" }))],
+    });
+    expect(pickTake(k(false, 4), k(true, 0))).toBe(2); // fewer items right, but the product is right
+    expect(pickTake(k(true, 0), k(false, 4))).toBe(1);
+    expect(pickTake(k(true, 1), k(true, 3))).toBe(2); // same product result: more items right
+    expect(pickTake(k(true, 3), null)).toBe(1);
+  });
+
+  it("storyboard: a square grid per sheet, and each take gets its later set-ups and its neighbours", async () => {
+    const P = await import("@/lib/director/prompts");
+    const { storyboardIds } = await import("@/lib/director/runner");
+    const { storyboardChecklist } = await import("@/lib/director/script");
+    expect([1, 2, 4, 5, 8, 9].map((n) => P.boardGrid(n).rows)).toEqual([1, 2, 2, 3, 3, 3]);
+    const s = normalizeScript(mockScript({ durationSec: 12, range: { min: 4, max: 10 } }), { min: 4, max: 10 });
+    const ids = s.shots.map((x) => x.id);
+    const sheet = P.storyboardSheetPrompt(s, s.shots, 1, "16:9", s.shots.length);
+    expect(sheet).toMatch(/grey marker and pencil sketch/);
+    expect(sheet).toContain(`Panel 1 (${ids[0]}`);
+    expect(storyboardChecklist(s, s.shots, P.boardGrid(s.shots.length), 1)[0]).toMatch(/^Exactly [123] rows x [123] columns/);
+    // a single shot in the middle: the shot before and the shot after
+    const mid = s.shots[1];
+    expect(storyboardIds(s, mid)).toEqual([{ id: ids[0], role: "previous" }, ...(ids[2] ? [{ id: ids[2], role: "next" }] : [])]);
+    // a scene of the first two shots: its later set-up and the next shot
+    const scene = { ...s.shots[0], shotIds: ids.slice(0, 2) } as any;
+    expect(storyboardIds(s, scene)).toEqual([{ id: ids[1], role: "later" }, ...(ids[2] ? [{ id: ids[2], role: "next" }] : [])]);
+  });
+
+  it("product checklist items are tagged so the pick can find them", async () => {
+    const { videoChecklist, isProductItem } = await import("@/lib/director/script");
+    const s = normalizeScript(mockScript({ durationSec: 12, range: { min: 4, max: 10 } }), { min: 4, max: 10 });
+    const sh = s.shots.find((x) => x.productVisible)!;
+    expect(videoChecklist(s, sh, "realistic").some(isProductItem)).toBe(true);
   });
 
   it("the editor may keep several pieces of a take; they are cleaned and fit the limit", async () => {
@@ -381,6 +662,133 @@ describe("Director pipeline: fewer beats, fully played", () => {
     const screen = snap.script!.shots.reduce((a, x) => a + x.screenSec, 0);
     expect(screen).toBeLessThanOrEqual(snap.brief!.durationSec + 1e-9);
     for (const sh of snap.script!.shots) expect(sh.screenSec).toBeGreaterThanOrEqual(Math.min(sh.actionSec, 10) * (screen < snap.brief!.durationSec - 0.5 ? 1 : 0) - 1e-9);
+  });
+});
+
+describe("Director pipeline: every action timed (2026-12-08)", () => {
+  it("a hand-over needs 2 s, any action 1 s; a nod or a body part is not a hand-over", async () => {
+    const { stepFloor } = await import("@/lib/director/script");
+    for (const t of ["she hands him the bottle", "hands it over", "holds the bottle out to him with her right hand", "holds out the bottle to him", "passes the can to Lek", "gives the bottle to the rider", "he takes it from her"])
+      expect(stepFloor(t), t).toBe(2);
+    for (const t of ["her right hand reaches onto the third shelf", "she gives her a small nod of thanks", "both hands on the lid", "she pulls the fridge door open"])
+      expect(stepFloor(t), t).toBe(1);
+  });
+
+  it("the code adds up the steps, raised to their floors, instead of trusting the director's actionSec", () => {
+    const raw = directorMockScript({ durationSec: 12, range: { min: 4, max: 10 } }) as any;
+    raw.shots[0].actionSec = 2;
+    raw.shots[0].actionSteps = ["0.4 | she looks up", "0.8 | she holds the bottle out to him", "1.5 | he grins", "nonsense without a time"];
+    const warnings: string[] = [];
+    const s = normalizeScript(raw, { min: 4, max: 10 }, undefined, warnings);
+    expect(s.shots[0].actionSteps.map((x) => x.sec)).toEqual([1, 2, 1.5]);
+    expect(s.shots[0].actionSec).toBe(4.5);
+    expect(warnings.some((w) => w.includes("actionSteps"))).toBe(true);
+    // a director that times more generously than its steps keeps its own (larger) number
+    raw.shots[0].actionSec = 6;
+    expect(normalizeScript(raw, { min: 4, max: 10 }).shots[0].actionSec).toBe(6);
+  });
+
+  it("a shot without steps is sent back to the director", async () => {
+    const { timingIssues } = await import("@/lib/director/script");
+    const s = normalizeScript(mockScript({ durationSec: 12, range: { min: 4, max: 10 } }), { min: 4, max: 10 });
+    s.shots[0].actionSteps = [];
+    expect(timingIssues(s, { max: 12, min: 10 }).some((x) => x.startsWith(`${s.shots[0].id} has no actionSteps`))).toBe(true);
+  });
+
+  it("a story that needs more time than the ad is an overrun, named by shot and storyboard beat", async () => {
+    const { storyOverrun, overrunMessage } = await import("@/lib/director/script");
+    const s = normalizeScript(mockScript({ durationSec: 12, range: { min: 4, max: 10 } }), { min: 4, max: 10 });
+    expect(storyOverrun(s, { max: 12 })).toBeNull();
+    s.shots[0].actionSec = 9;
+    s.shots[0].storyboardBeatIds = ["b1"];
+    const o = storyOverrun(s, { max: 12 })!;
+    expect(o.need).toBeGreaterThan(13);
+    expect(o.shots[0].id).toBe(s.shots[0].id);
+    const msg = overrunMessage(o, [{ id: "b1", text: "She hands the rider her bottle" }]);
+    expect(msg).toMatch(/^Stopped before any images or video were made/);
+    expect(msg).toContain('b1: "She hands the rider her bottle"');
+    expect(msg).toContain("Resume");
+  });
+
+  it("the steps are grouped into beats of at least 1.5 s on the take's clock, and the director's own timestamps are dropped", async () => {
+    const { beatWindows, stripTimestamps, MIN_BEAT_SEC } = await import("@/lib/director/script");
+    const steps = [
+      { sec: 0.5, what: "she looks right" },
+      { sec: 0.5, what: "she sees the rider" },
+      { sec: 2, what: "she holds the bottle out to him" },
+      { sec: 1, what: "he grins" },
+    ];
+    const b = beatWindows({ actionSteps: steps }, { start: 4, end: 10 });
+    expect(b[0].start).toBe(4);
+    expect(b.at(-1)!.end).toBe(10);
+    for (const x of b) expect(x.end - x.start).toBeGreaterThanOrEqual(MIN_BEAT_SEC - 1e-9);
+    expect(b.map((x) => x.what).join(" ")).toContain("she looks right; then she sees the rider");
+    expect(beatWindows({ actionSteps: [] }, { start: 0, end: 5 })).toEqual([]);
+    expect(stripTimestamps("0.0-0.4 s: the soi lies still. 0.4-1.0 s: Mai steps in at 2 km/h")).toBe("the soi lies still. Mai steps in at 2 km/h");
+  });
+
+  it("the take prompt gives the video model the grouped beats, not the director's sub-second timestamps", async () => {
+    const { takePrompt } = await import("@/lib/director/assemble");
+    const s = normalizeScript(mockScript({ durationSec: 12, range: { min: 4, max: 10 } }), { min: 4, max: 10 });
+    const sh = { ...s.shots[0], screenSec: 2, action: "0.0-0.4 s: she reaches. 0.4-0.8 s: she grips.", actionSteps: [{ sec: 1, what: "she reaches" }, { sec: 1, what: "she grips the bottle" }] };
+    const text = takePrompt({ script: s, shots: [sh], durationSec: 5, aspectRatio: "16:9", style: "realistic" });
+    expect(text).toContain("she reaches; then she grips the bottle");
+    expect(text).not.toContain("0.0-0.4 s");
+  });
+
+  it("a mock run whose story cannot fit stops after the script, before any image or video, and Resume goes ahead", async () => {
+    const b = createBrief({ name: "Too long", product: "[[mockslow:script]] Glow serum", audience: "adults", tone: "calm", durationSec: 8, aspectRatio: "16:9", brandNotes: "" });
+    const id = createDirectorRun({ briefId: b.id, vendors: { script: "anthropic", image: "openai", video: "gemini" }, runCapUsd: 50 }).runId;
+    await waitIdle(id);
+    let snap = directorSnapshot(id)!;
+    expect(snap.run.status).toBe("failed");
+    expect(snap.run.error).toMatch(/^Stopped before any images or video were made/);
+    expect(snap.steps.some((x) => x.step === "reference" || x.step === "keyframe" || x.step === "video")).toBe(false);
+    expect((snap.script as any).timing.overrun.need).toBeGreaterThan(8);
+    resumeDirector(id);
+    await waitIdle(id);
+    snap = directorSnapshot(id)!;
+    expect(snap.run.status).toBe("completed");
+  });
+
+  it("a failed video take is NOT re-made automatically: it is kept and flagged for the human review (images still retry once)", async () => {
+    const b = createBrief({ name: "No video retry", product: "[[mockfail:check]] Glow serum", audience: "adults", tone: "calm", durationSec: 8, aspectRatio: "16:9", brandNotes: "" });
+    const id = createDirectorRun({ briefId: b.id, vendors: { script: "anthropic", image: "openai", video: "gemini" } }).runId;
+    await waitIdle(id);
+    const snap = directorSnapshot(id)!;
+    expect(snap.run.status).toBe("completed");
+    const keys = snap.steps.map((x) => x.key);
+    expect(keys.some((k) => /^video:.*:a2:/.test(k))).toBe(false);
+    expect(keys.some((k) => /:image:2$/.test(k))).toBe(true);
+    const choices = snap.shots.map((x) => x.currentClip as any).filter(Boolean);
+    expect(choices.length).toBeGreaterThan(0);
+    for (const c of choices.filter((c) => !c.passed)) {
+      expect(c.flagged).toBe(true);
+      expect(c.reason).toMatch(/no automatic re-take/);
+    }
+    expect(choices.some((c) => !c.passed)).toBe(true);
+  });
+
+  it("retryVideo: true still re-makes a failed take once", async () => {
+    const b = createBrief({ name: "Video retry on", product: "[[mockfail:check]] Glow serum", audience: "adults", tone: "calm", durationSec: 8, aspectRatio: "16:9", brandNotes: "" });
+    const id = createDirectorRun({ briefId: b.id, vendors: { script: "anthropic", image: "openai", video: "gemini" }, retryVideo: true }).runId;
+    await waitIdle(id);
+    const snap = directorSnapshot(id)!;
+    expect(snap.run.status).toBe("completed");
+    expect(snap.steps.some((x) => /^video:.*:a2:/.test(x.key))).toBe(true);
+  });
+
+  it("the planning calls think at high effort, and Claude is sent output_config.effort", async () => {
+    const { PLANNING_EFFORT } = await import("@/lib/director/runner");
+    expect(PLANNING_EFFORT).toBe("high");
+    const { AnthropicAdapter } = await import("@/lib/providers/anthropic");
+    const a = new AnthropicAdapter({ mockResolver: () => false }) as any;
+    let body: any = null;
+    a.client = () => ({ messages: { stream: (b: any) => ((body = b), { finalMessage: async () => ({ stop_reason: "end_turn", content: [{ type: "text", text: "{}" }], usage: { input_tokens: 1, output_tokens: 1 } }) }) } });
+    await a.rawStructured({ system: "s", prompt: "p", schemaName: "x", effort: "high" }, { type: "object", properties: {} }, "claude-opus-5-5");
+    expect(body.output_config.effort).toBe("high");
+    await a.rawStructured({ system: "s", prompt: "p", schemaName: "x" }, { type: "object", properties: {} }, "claude-opus-5-5");
+    expect(body.output_config.effort).toBeUndefined();
   });
 });
 
@@ -409,32 +817,32 @@ describe("Director pipeline: one colour grade, real casting, film grammar", () =
 describe("Director pipeline: floor plan, blocking and storyboard", () => {
   it("the director must plan the set, and every check verifies it", async () => {
     const P = await import("@/lib/director/prompts");
-    const { keyframeChecklist, videoChecklist, locationChecklist } = await import("@/lib/director/script");
+    const { locationChecklist, spotChecklist } = await import("@/lib/director/script");
     const text = P.scriptPrompt(listBriefs()[0], "realistic", { min: 4, max: 10 }, { product: 0, characters: 0, locations: 0 });
     expect(text).toContain("SET, BLOCKING AND CONTINUITY");
     expect(text).toMatch(/layout, lighting/);
     const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
     const s = normalizeScript(raw, { min: 4, max: 10 });
-    const sh = s.shots[0];
-    expect(keyframeChecklist(s, sh, "realistic").join("\n")).toMatch(/matches the floor plan/);
-    expect(keyframeChecklist(s, sh, "realistic").join("\n")).toMatch(/where the blocking puts them/);
-    expect(videoChecklist(s, sh, "realistic").join("\n")).toMatch(/keeps its floor plan/);
-    expect(locationChecklist(s, s.locations[0].id, "realistic").join("\n")).toMatch(/floor plan are visible/);
+    // the image checks are one short fact per item: the whole floor plan is never one item
+    const loc = locationChecklist(s, s.locations[0].id, "realistic");
+    expect(loc).toContain("the long oak counter is visible");
+    expect(loc.join("\n")).not.toContain(s.locations[0].layout);
+    for (const x of [...loc, ...spotChecklist(s, s.locations[0].id, "counter", "realistic")]) expect(x.split(/\s+/).length).toBeLessThanOrEqual(40);
   });
 
   it("a scene take gets its other set-ups' keyframes as storyboard references", async () => {
     const { videoLadder } = await import("@/lib/director/runner");
     const img = (label: string) => ({ bytes: Buffer.from(""), mime: "image/png", label });
     const l = videoLadder(img("kf"), [img("person")], [img("product")], [img("storyboard s2")]);
-    expect(l[0].references.map((r) => r.label)).toEqual(["storyboard s2", "person", "product"]);
-    expect(l[0].label).toContain("storyboard");
+    expect(l[0].references.map((r) => r.label)).toEqual(["kf", "product", "person", "storyboard s2"]);
+    expect(l[0].label).toContain("guide");
   });
 });
 
-// ------------------------------------------------------------------ fix/director-video-prompt: the plan reaches the video model
+// ------------------------------------------------------------------ the video prompt in the user's 7-part frame (2026-12-08)
 
-import { assemblePrompt } from "@/lib/director/assemble";
-import { CRAFT_COMMON, CRAFT_OMNI } from "@/lib/director/craft";
+import { REFERENCES_SLOT, fillReferences, takePrompt } from "@/lib/director/assemble";
+import { omniInput } from "@/lib/providers/gemini";
 import { snapFov } from "@/lib/director/schemas";
 
 /** The croissant ad's storyboard, as the client wrote it, split into the four beats the director must keep. */
@@ -450,85 +858,94 @@ function sampleScript() {
   const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 }, storyboard: STORYBOARD });
   return normalizeScript(raw, { min: 4, max: 10 });
 }
+const img = (label: string) => ({ bytes: Buffer.from(""), mime: "image/png", label });
+const words = (t: string) => t.split(/\s+/).filter(Boolean).length;
 
-describe("Director pipeline: the video prompt is assembled from the plan", () => {
-  it("copies the floor plan, product look, blocking, acting task and foley word for word, and has no \"cut to\"", () => {
+describe("Director pipeline: the video prompt is the user's 7-part frame", () => {
+  it("has the seven sections in order, stays short, and leaves out the floor plan and acting notes", () => {
     const s = sampleScript();
     const shots = s.shots.slice(0, 2);
-    shots[0].productLook = "glossy chocolate croissant in a clear tray, one corner of the foil lid peeled back";
-    shots[1].foley = [{ atSec: 2.1, sound: "crisp snap of the chocolate shell, then flaky crackle" }];
-    const loc = s.locations.find((l) => l.id === shots[0].locationId)!;
-    for (const vendor of ["gemini", "bytedance"] as const) {
-      const text = assemblePrompt(vendor, { script: s, shots, durationSec: 8, beats: "Beat 1 (s1), 0-2 s: the camera pushes in.", useCraftText: true });
-      expect(text).toContain(loc.layout);
-      expect(text).toContain(loc.lighting);
-      expect(text).toContain(shots[0].productLook);
-      expect(text).toContain(shots[0].blocking);
-      expect(text).toContain(shots[0].inFrame);
-      expect(text).toContain(shots[0].actingTask[0].tactic);
-      expect(text).toContain(shots[0].performance);
-      expect(text).toContain("crisp snap of the chocolate shell, then flaky crackle");
-      expect(text).toContain("Beat 1 (s1), 0-2 s: the camera pushes in.");
-      expect(text).not.toMatch(/cut to/i);
-    }
+    const text = takePrompt({ script: s, shots, durationSec: 8, aspectRatio: "16:9", style: "realistic" });
+    const order = ["OVERALL", REFERENCES_SLOT, "STYLE", "CAMERA", "BREAKDOWN", "AUDIO", "AVOID"].map((h) => text.indexOf(h));
+    expect(order.every((x) => x >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(text).toMatch(/16:9, 8 s, one continuous take/);
+    expect(text).toMatch(/No subtitles.*no voice-over, no dialogue, no music/);
+    expect(text).not.toContain(s.locations[0].layout);
+    expect(text).not.toMatch(/ACTING TASK|POSITIVE LOCKS|LOCATION MAP|CRAFT/);
+    const filled = fillReferences(text, "gemini", [img("the person: Maya"), img("the location: sunlit apartment kitchen")], s, shots);
+    expect(words(filled)).toBeLessThanOrEqual(500);
   });
 
-  it("the same text in neighbouring shots becomes one entry over the joined time window, and different text stays apart", () => {
-    const s = sampleScript();
-    const shots = s.shots.slice(0, 3).map((x) => ({ ...x, screenSec: 2, inFrame: "the white bakery rack, third tier" }));
-    shots[2].inFrame = "the counter by the door";
-    const text = assemblePrompt("gemini", { script: s, shots, durationSec: 8, beats: "b" });
-    expect(text).toContain("- 0-4 s: the white bakery rack, third tier");
-    expect(text).toContain("- 4-6 s: the counter by the door");
-    expect(text.match(/white bakery rack, third tier/g)).toHaveLength(1);
-    // one person with the same task in all three shots has one task block over 0-6 s
-    for (const sh of shots) sh.actingTask = [{ characterId: "c1", direction: "d", motive: "m", goal: "g", obstacle: "o", tactic: "t" }];
-    expect(assemblePrompt("gemini", { script: s, shots, durationSec: 8, beats: "b" }).match(/ACTING TASK: /g)).toHaveLength(1);
-  });
-
-  it("Omni gets no first-frame or identity text (it sees the images); Seedance gets every block", () => {
+  it("the breakdown gives each shot its seconds, storyboard beat, framing and timed beats, with the people tagged by their image", () => {
     const s = sampleScript();
     const shots = s.shots.slice(0, 2);
-    const omni = assemblePrompt("gemini", { script: s, shots, durationSec: 8, beats: "b" });
-    const seed = assemblePrompt("bytedance", { script: s, shots, durationSec: 8, beats: "b", sheets: { c1: { sheet: "A woman in her late twenties with warm brown skin.", keyFeatures: ["short curly black hair"] } } });
-    expect(omni).not.toMatch(/^ACTIVE REFERENCES$/m);
-    expect(omni).not.toMatch(/^FIRST FRAME$/m);
-    expect(omni).toContain(CRAFT_OMNI);
-    expect(seed).toMatch(/^ACTIVE REFERENCES$/m);
-    expect(seed).toMatch(/^FIRST FRAME$/m);
-    expect(seed).toContain("short curly black hair");
-    expect(seed).toContain(shots[0].startState);
-    expect(seed).not.toContain(CRAFT_OMNI);
+    const text = takePrompt({ script: s, shots, durationSec: 8, aspectRatio: "16:9", style: "realistic" });
+    const beat = shots[0].storyboardBeatIds[0];
+    expect(text).toMatch(new RegExp(`^0-[\\d.]+ s · shot ${shots[0].id} · beat ${beat}[^\\n]* · ${shots[0].camera.framing}`, "m"));
+    expect(text).toMatch(/^- [\d.]+-[\d.]+ s: she reaches out/m);
+    // Maya's image is the second one sent: her first mention in each line carries its tag
+    const filled = fillReferences(text, "gemini", [img("the product: Glow"), img("the person: Maya"), img("the location, close view: the long oak counter")], s, shots);
+    expect(filled).toMatch(/^<IMAGE_REF_1> = Maya \(hero\)$/m);
+    expect(filled).toMatch(/^<IMAGE_REF_0> = the product, Glow$/m);
+    expect(filled).toMatch(/^<IMAGE_REF_2> = the set, close view: the long oak counter$/m);
+    expect(filled).toMatch(/Maya \(<IMAGE_REF_1>\)/);
+    expect(filled).toMatch(/These images override your own ideas/);
+    expect(filled).not.toMatch(/\[\[/);
   });
 
-  it("the craft text is added by default and left out with useCraftText off, and is at most 300 words", () => {
+  it("Seedance gets plain image numbers, and a person with no image is described in words", () => {
     const s = sampleScript();
     const shots = s.shots.slice(0, 1);
-    expect(CRAFT_COMMON.split(/\s+/).length).toBeLessThanOrEqual(300);
-    const on = assemblePrompt("bytedance", { script: s, shots, durationSec: 6, beats: "b" });
-    const off = assemblePrompt("bytedance", { script: s, shots, durationSec: 6, beats: "b", useCraftText: false });
-    expect(on).toContain(CRAFT_COMMON);
-    expect(off).not.toContain(CRAFT_COMMON);
-    expect(on.replace(CRAFT_COMMON, "").replace(/\n{3,}/g, "\n\n")).toBe(off);
-    expect(directorConfig({ briefId, vendors: { ...VENDORS } }).useCraftText).toBe(true);
-    expect(directorConfig({ briefId, vendors: { ...VENDORS }, useCraftText: false }).useCraftText).toBe(false);
+    const text = takePrompt({ script: s, shots, durationSec: 6, aspectRatio: "9:16", style: "realistic" });
+    const filled = fillReferences(text, "bytedance", [img("the location: sunlit apartment kitchen")], s, shots, { c1: { keyFeatures: ["short curly black hair", "cream knit sweater"] } });
+    expect(filled).toMatch(/^\[Image 1\] = the set, wide view: sunlit apartment kitchen$/m);
+    expect(filled).toMatch(/^Maya \(no image\): short curly black hair, cream knit sweater$/m);
+    expect(filled).not.toMatch(/IMAGE_REF|\[\[/);
   });
 
-  it("an old script without the new fields still parses, normalises and assembles", () => {
+  it("audio puts the shot's sounds on the take clock; avoid lists the brief's never-rules; a slow-motion shot is not told to avoid slow motion", () => {
+    const s = sampleScript();
+    const shots = s.shots.slice(0, 2).map((x) => ({ ...x, screenSec: 3 }));
+    shots[1].foley = [{ atSec: 1.2, sound: "crisp snap of the chocolate shell" }];
+    const text = takePrompt({ script: s, shots, durationSec: 8, aspectRatio: "16:9", style: "realistic" });
+    expect(text).toContain("- at 4.2 s: crisp snap of the chocolate shell");
+    expect(text).toMatch(/AVOID\n.*a bottle held by the neck/);
+    expect(text).toMatch(/AVOID\n.*slow motion/);
+    shots[0].action = "slow-motion pour into the mug";
+    expect(takePrompt({ script: s, shots, durationSec: 8, aspectRatio: "16:9", style: "realistic" })).not.toMatch(/AVOID\n.*slow motion/);
+  });
+
+  it("the camera line comes from the brief's camera direction, one sentence", () => {
+    const s = sampleScript();
+    const text = takePrompt({ script: s, shots: s.shots.slice(0, 1), durationSec: 6, aspectRatio: "16:9", style: "realistic", cameraNote: "ARRI Alexa 35 with Cooke S4 primes, handheld. Then a lot more detail nobody needs." });
+    expect(text).toMatch(/CAMERA\nARRI Alexa 35 with Cooke S4 primes, handheld\.\n/);
+  });
+
+  it("Omni adds no image list of its own when the prompt has one", () => {
+    const withList = omniInput({ prompt: "P", aspectRatio: "16:9", durationSec: 6, references: [img("the person: Maya")], refsInPrompt: true }) as any[];
+    const without = omniInput({ prompt: "P", aspectRatio: "16:9", durationSec: 6, references: [img("the person: Maya")] }) as any[];
+    const textOf = (x: any[]) => JSON.stringify(x.filter((p) => p.type === "text"));
+    expect(textOf(withList)).not.toMatch(/must look exactly like/);
+    expect(textOf(without)).toMatch(/must look exactly like/);
+  });
+
+  it("an old script without the new fields still parses, normalises and makes a take prompt", () => {
     const raw: any = JSON.parse(JSON.stringify(mockScript({ durationSec: 12, range: { min: 4, max: 10 } })));
     delete raw.storyboardBeats;
+    delete raw.avoid;
     for (const sh of raw.shots) {
-      for (const k of ["storyboardBeatIds", "inFrame", "productLook", "cutBridge", "actingTask", "foley"]) delete sh[k];
+      for (const k of ["storyboardBeatIds", "foley", "actionSteps", "spotId"]) delete sh[k];
       sh.camera.lens = "35mm";
     }
     const parsed = directorScriptSchema.parse(raw);
     expect(parsed.storyboardBeats).toEqual([]);
-    expect(parsed.shots[0]).toMatchObject({ storyboardBeatIds: [], inFrame: "", productLook: "", cutBridge: "", actingTask: [], foley: [] });
+    expect(parsed.avoid).toEqual([]);
+    expect(parsed.shots[0]).toMatchObject({ storyboardBeatIds: [], inFrame: "", productLook: "", cutBridge: "", actingTask: [], performance: "", foley: [] });
     expect(parsed.shots[0].camera.lens).toBe("63° FOV");
     // a stored script is read from the database as plain JSON, with no defaults applied
     const stored: any = JSON.parse(JSON.stringify(raw));
-    expect(() => assemblePrompt("gemini", { script: stored, shots: stored.shots.slice(0, 2), durationSec: 8, beats: "b" })).not.toThrow();
-    expect(() => assemblePrompt("bytedance", { script: stored, shots: stored.shots.slice(0, 2), durationSec: 8, beats: "b" })).not.toThrow();
+    expect(() => fillReferences(takePrompt({ script: stored, shots: stored.shots.slice(0, 2), durationSec: 8, aspectRatio: "16:9", style: "realistic" }), "gemini", [], stored, stored.shots.slice(0, 2))).not.toThrow();
     expect(() => normalizeScript(stored, { min: 4, max: 10 })).not.toThrow();
   });
 
@@ -609,14 +1026,14 @@ describe("Director pipeline: storyboard coverage", () => {
       const { eq } = await import("drizzle-orm");
       const prompts = getDb().select().from(directorSteps).where(eq(directorSteps.runId, id)).all().filter((x) => x.step === "video").map((x) => x.prompt ?? "");
       expect(prompts.length).toBeGreaterThan(0);
-      const loc = snap.script!.locations[0];
       for (const p of prompts) {
-        expect(p).toContain(loc.layout);
-        expect(p).toMatch(/^BEATS$/m);
-        expect(p).toMatch(/^POSITIVE LOCKS$/m);
-        expect(p).not.toMatch(/cut to/i);
-        expect(/^ACTIVE REFERENCES$/m.test(p)).toBe(video === "bytedance");
+        for (const h of ["OVERALL", "REFERENCES", "STYLE", "CAMERA", "BREAKDOWN", "AUDIO", "AVOID"]) expect(p).toMatch(new RegExp(`^${h}$`, "m"));
+        expect(p).not.toContain(snap.script!.locations[0].layout);
+        expect(p).not.toMatch(/cut to|\[\[/i);
+        expect(p.split(/\s+/).length).toBeLessThanOrEqual(500);
       }
+      // every storyboard beat is named in the breakdown of some take
+      for (const beat of snap.script!.storyboardBeats) expect(prompts.some((p) => new RegExp(`· beat [^·]*\\b${beat.id}\\b`).test(p))).toBe(true);
     }
   });
 });
@@ -647,7 +1064,8 @@ describe("Director pipeline: the schema sent to Claude", () => {
 
   it("sends nested object lists as string lists", () => {
     expect(plan.properties.storyboardBeats).toEqual({ type: "array", items: { type: "string" } });
-    expect(shotProps.actingTask).toEqual({ type: "array", items: { type: "string" } });
+    expect(shotProps.actingTask).toBeUndefined();
+    expect(plan.properties.avoid).toEqual({ type: "array", items: { type: "string" } });
     expect(shotProps.foley).toEqual({ type: "array", items: { type: "string" } });
   });
 
@@ -656,15 +1074,13 @@ describe("Director pipeline: the schema sent to Claude", () => {
     expect(JSON.stringify(shots).length).toBeLessThan(2500);
   });
 
-  it("acting tasks, foley and beats written as strings parse back to the same objects", () => {
+  it("foley and beats written as strings parse back to the same objects", () => {
     const s = mockScript({ durationSec: 12, range: { min: 4, max: 10 }, storyboard: STORYBOARD });
     const withTasks = { ...s, shots: s.shots.map((sh, i) => ({ ...sh, foley: i === 0 ? [{ atSec: 2.1, sound: "crisp snap of the chocolate shell, then flaky crackle" }] : sh.foley })) };
-    expect(withTasks.shots.some((x) => x.actingTask.length)).toBe(true);
     expect(withTasks.storyboardBeats.length).toBe(4);
     const warnings: string[] = [];
     const back = fromWire(scriptToWire(withTasks) as never, warnings);
     expect(back.storyboardBeats).toEqual(withTasks.storyboardBeats);
-    expect(back.shots.map((x) => x.actingTask)).toEqual(withTasks.shots.map((x) => x.actingTask));
     expect(back.shots.map((x) => x.foley)).toEqual(withTasks.shots.map((x) => x.foley));
     expect(warnings).toEqual([]);
     // and the wire form really is strings
@@ -685,7 +1101,7 @@ describe("Director pipeline: the schema sent to Claude", () => {
 
     const s = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
     const wire: any = JSON.parse(JSON.stringify(scriptToWire(s)));
-    wire.shots[0].actingTask = ["c1 | only | three | parts", ...wire.shots[0].actingTask];
+    wire.shots[0].actingTask = ["c1 | only | three | parts", "c1 | d | m | g | o | t"];
     wire.shots[0].foley = ["when? | boom", "1 | ok"];
     wire.storyboardBeats = ["b1 | fine", "broken"];
     const warnings: string[] = [];
@@ -728,6 +1144,87 @@ describe("Director pipeline: the schema sent to Claude", () => {
     expect(shotsText).toContain("THE-PLAN-MARKER");
     expect(shotsText).toMatch(/Return JSON with: shots \[/);
     expect(shotsText).toContain('"atSec | sound"');
-    expect(shotsText).toContain('"characterId | direction | motive | goal | obstacle | tactic"');
+    expect(shotsText).not.toContain("actingTask");
+    expect(planText).toContain('avoid ["short thing the video must never show"');
+  });
+});
+
+// ------------------------------------------------------------------ every person referenced, a view per spot (2026-12-08)
+
+import { parseSpot, scenesOf, MAX_SHOTS_PER_TAKE } from "@/lib/director/script";
+import { scriptPrompt as scriptPromptForCast } from "@/lib/director/prompts";
+
+describe("Director pipeline: whole cast and spot views (Coke run 74671375)", () => {
+  const person = (i: number) => ({ id: `c${i}`, name: `Person ${i}`, role: "supporting", appearance: "late 20s", wardrobe: "white tee", keyFeatures: ["white tee"] });
+
+  it("keeps every character (no cap of 3): the two friends at the table get references too", () => {
+    const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
+    const five = { ...raw, characters: [1, 2, 3, 4, 5].map(person), shots: raw.shots.map((sh) => ({ ...sh, characterIds: ["c1", "c4", "c5"] })) };
+    const s = normalizeScript(five, { min: 4, max: 10 });
+    expect(s.characters.map((c) => c.id)).toEqual(["c1", "c2", "c3", "c4", "c5"]);
+    expect(s.shots[0].characterIds).toEqual(["c1", "c4", "c5"]);
+  });
+
+  it("parses spots, and drops a shot's spotId that its location does not have", () => {
+    expect(parseSpot("fridge | the glass-door fridge | medium view from the pavement")).toEqual({ id: "fridge", name: "the glass-door fridge", view: "medium view from the pavement" });
+    expect(parseSpot("no view here")).toBeNull();
+    const raw = mockScript({ durationSec: 12, range: { min: 4, max: 10 } });
+    const s = normalizeScript({ ...raw, shots: raw.shots.map((sh, i) => ({ ...sh, spotId: i === 0 ? "garage" : "fridge" })) }, { min: 4, max: 10 });
+    expect(s.locations[0].spots.map((x) => x.id)).toEqual(["counter", "fridge"]);
+    expect(s.shots[0].spotId).toBe("");
+    expect(s.shots[1].spotId).toBe("fridge");
+  });
+
+  it("a take never moves from one spot to another, and films at most 2 shots", () => {
+    const s = normalizeScript(mockScript({ durationSec: 12, range: { min: 4, max: 10 } }), { min: 4, max: 10 });
+    s.shots.forEach((sh, i) => Object.assign(sh, { locationId: "l1", spotId: ["counter", "fridge", "fridge", "fridge", "counter", "counter"][i] ?? "counter", screenSec: 2, cutToNext: "hard_cut" }));
+    const sc = scenesOf(s, { min: 3, max: 15 });
+    const ids = s.shots.map((x) => x.id);
+    expect(MAX_SHOTS_PER_TAKE).toBe(2);
+    expect(sc.map((x) => x.shotIds)).toEqual([[ids[0]], [ids[1], ids[2]], [ids[3]], [ids[4], ids[5]]]);
+    for (const x of sc) expect(new Set(x.shotIds.map((id) => s.shots.find((y) => y.id === id)!.spotId)).size).toBe(1);
+  });
+
+  it("with more images than fit, every person is kept before the product, the place and the guide", () => {
+    const img = (label: string) => ({ bytes: Buffer.from(label), mime: "image/png", label });
+    const people = [1, 2, 3, 4, 5].map((i) => img(`the person: P${i}`));
+    const things = [img("the product"), img("the location, close view: fridge"), img("the location")];
+    const [first] = videoLadder(img("guide"), people, things, [img("board")]);
+    expect(first.references).toHaveLength(8);
+    for (const p of people) expect(first.references).toContain(p);
+    expect(first.references.map((r) => r.label)).toContain("the location, close view: fridge");
+  });
+
+  it("tells the director to cast everyone on screen and to film one spot per shot", () => {
+    const b = listBriefs()[0];
+    const text = scriptPromptForCast(b, "realistic", { min: 4, max: 10 }, { product: 0, characters: 0, locations: 0 }, "plan", {});
+    expect(text).not.toMatch(/0 to 3 people/);
+    expect(text).toMatch(/CAST: every person who appears on screen/);
+    expect(text).toMatch(/SPOTS: in every location/);
+    expect(text).toContain('spots ["id | name | what the camera sees there", ...]');
+  });
+
+  it("a mock run makes a checked close view per used spot from the wide plate, and sends it with the take", async () => {
+    const id = createDirectorRun({ briefId, vendors: VENDORS }).runId;
+    await waitIdle(id);
+    const snap = directorSnapshot(id)!;
+    expect(snap.run.status).toBe("completed");
+    const keys = snap.steps.map((x) => x.key);
+    expect(keys.some((k) => /^ref:spot:l1:counter:image:1$/.test(k))).toBe(true);
+    expect(keys.some((k) => /^ref:spot:l1:counter:choice$/.test(k))).toBe(true);
+    // only spots a shot uses get a view (the mock's shots are all at the counter)
+    expect(keys.some((k) => k.startsWith("ref:spot:l1:fridge"))).toBe(false);
+  });
+});
+
+describe("Director pipeline: the video check sees the whole clip", () => {
+  it("spreads the sampled frames from the first to the last (a 15 s take at 2 fps is 30 frames; 24 are kept)", async () => {
+    const { spreadFrames } = await import("@/lib/director/runner");
+    const frames = Array.from({ length: 30 }, (_, i) => (i + 0.5) / 2);
+    const kept = spreadFrames(frames, 24);
+    expect(kept).toHaveLength(24);
+    expect(kept[0]).toBe(0.25);
+    expect(kept.at(-1)).toBe(14.75);
+    expect(spreadFrames([1, 2, 3], 24)).toEqual([1, 2, 3]);
   });
 });

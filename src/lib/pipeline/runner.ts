@@ -18,7 +18,7 @@ import { briefVars, compileStagePrompts, sha } from "./compiler";
 import { castOf, shotCast } from "./cast";
 import { locationOfShot, locationsOf } from "./locations";
 import { goldenUpstream } from "./golden";
-import { assetUseFor, REPLACED_PROMPT, referenceNote, type AssetUse } from "./assets";
+import { assetUseFor, endCardText, REPLACED_PROMPT, referenceNote, type AssetUse } from "./assets";
 import { getVersionContent } from "./prompts";
 import { getNode, getRun, nodeArtifacts, nodeSummary, rootNode, runNodes, staleSet, updateNode, updateRun } from "./repo";
 import { STAGES } from "./stages";
@@ -554,11 +554,11 @@ async function execNode(runId: string, nodeId: string, h: Handle): Promise<void>
       let endCard: string | undefined;
       const ec = brief.endCard;
       if (ec?.enabled) {
-        const text = ec.text?.trim() || String(upstream.script?.tagline ?? "").trim();
+        const text = endCardText(ec, upstream.script?.tagline);
         if (!stitched) endCard = results.length > 1 ? "skipped: the clips could not be stitched (is ffmpeg installed?)" : "skipped: no video";
         else {
           try {
-            finalPath = await appendEndCard(stitched, { logoPath: ec.logo?.path ?? null, text, background: ec.background });
+            finalPath = await appendEndCard(stitched, { logoPath: ec.logo?.path ?? null, text });
             finalMeta.endCard = { logo: !!ec.logo, text };
             endCard = "added";
           } catch (e) {

@@ -9,9 +9,9 @@ import { STAGE_ORDER } from "@/config/capabilities";
 import { getDb } from "@/lib/db/client";
 import { apiCalls, artifacts } from "@/lib/db/schema";
 import { findFfmpeg, mediaPath, saveMedia } from "@/lib/media";
-import { appendEndCard, probeVideo } from "@/lib/endcard";
+import { appendEndCard, logoLayout, probeVideo } from "@/lib/endcard";
 import { getCurrentVersion } from "@/lib/pipeline/prompts";
-import { assetUseFor, normalizeAssets, REPLACED_PROMPT } from "@/lib/pipeline/assets";
+import { assetUseFor, endCardText, normalizeAssets, normalizeEndCard, REPLACED_PROMPT } from "@/lib/pipeline/assets";
 import { runNodes } from "@/lib/pipeline/repo";
 import { createBrief, getBrief, listBriefs, planRun, createRun } from "@/lib/pipeline/service";
 import { waitForRuns } from "@/lib/demo";
@@ -143,7 +143,7 @@ describe("logo end card (mock)", () => {
   it("adds the card to the final video, and changes only the video node key", { timeout: 120000 }, async () => {
     const logo = photo();
     const off = briefWith({});
-    const on = briefWith({}, { enabled: true, logo, text: "", background: "#000000" });
+    const on = briefWith({}, { enabled: true, logo, text: "", logoOnly: false, background: "#000000" });
     const key = (id: string) => Object.fromEntries(planRun({ kind: "pipeline", briefId: id, specs: [gemini] }).plan.nodes.map((n) => [n.stage, n.key]));
     const [k0, k1] = [key(off.id), key(on.id)];
     expect(k1.keyframes).toBe(k0.keyframes);
@@ -162,6 +162,42 @@ describe("logo end card (mock)", () => {
     expect(meta.endCard.text.length).toBeGreaterThan(0); // the script's tagline, since the brief's end line is empty
     const clipsSec = nodeArts(video.id).filter((a) => a.kind === "video").length * 2; // mock clips are 2 s
     expect(probeVideo(findFfmpeg()!, mediaPath(final.path))!.duration).toBeGreaterThan(clipsSec + 2);
+  });
+});
+
+describe("end card line", () => {
+  const logo = { path: "logo.png", mime: "image/png" };
+  it("logo only shows no line, but only when there is a logo to show", () => {
+    expect(endCardText({ logo, text: "Escape Into Sound.", logoOnly: true }, "tagline")).toBe("");
+    expect(endCardText({ logo: null, text: "", logoOnly: true }, "tagline")).toBe("tagline");
+  });
+  it("otherwise the brief's end line, else the script's tagline", () => {
+    expect(endCardText({ logo, text: " Escape Into Sound. ", logoOnly: false }, "tagline")).toBe("Escape Into Sound.");
+    expect(endCardText({ logo, text: "", logoOnly: false }, " tagline ")).toBe("tagline");
+    expect(endCardText({ logo, text: "", logoOnly: false }, undefined)).toBe("");
+  });
+  it("older briefs without the setting read as not logo-only", () => {
+    expect(normalizeEndCard({ enabled: true, logo, text: "x", background: "#000000" }).logoOnly).toBe(false);
+  });
+});
+
+describe("end card background, read from the logo", () => {
+  const S = 64;
+  /** A square RGBA logo: `edge` colour on the outer ring (alpha included), `mark` colour inside. */
+  const logoPx = (edge: number[], mark: number[]) => {
+    const px = new Uint8Array(S * S * 4);
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) px.set(x < 2 || y < 2 || x >= S - 2 || y >= S - 2 || (x - 32) ** 2 + (y - 32) ** 2 > 400 ? edge : mark, (y * S + x) * 4);
+    return px;
+  };
+  it("a logo with its own background in the video's shape fills the card, on the colour of its edges", () => {
+    expect(logoLayout(logoPx([20, 22, 30, 255], [220, 220, 220, 255]), S, 1376 / 768, 16 / 9)).toEqual({ background: "#14161e", fill: true });
+  });
+  it("a logo with its own background in another shape is centred on the colour of its edges", () => {
+    expect(logoLayout(logoPx([255, 255, 255, 255], [200, 0, 0, 255]), S, 1, 16 / 9)).toEqual({ background: "#ffffff", fill: false });
+  });
+  it("a transparent logo gets a dark card when light and a white card when dark", () => {
+    expect(logoLayout(logoPx([0, 0, 0, 0], [240, 240, 240, 255]), S, 1, 16 / 9)).toEqual({ background: "#0a0a0a", fill: false });
+    expect(logoLayout(logoPx([0, 0, 0, 0], [20, 20, 20, 255]), S, 1, 16 / 9)).toEqual({ background: "#ffffff", fill: false });
   });
 });
 

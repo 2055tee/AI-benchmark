@@ -33,6 +33,8 @@ export interface TextRequest extends BaseRequest {
   prompt: string;
   /** images the model looks at (vision), sent before the prompt as "Image 1", "Image 2"... */
   images?: VideoImage[];
+  /** how hard the model thinks (Claude's output_config.effort); vendors without it ignore it. Unset = the model's default. */
+  effort?: "low" | "medium" | "high" | "xhigh" | "max";
 }
 export type StructuredRequest = TextRequest & { schemaName: string };
 
@@ -56,6 +58,8 @@ export interface VideoRequest extends BaseRequest {
   firstFrame?: VideoImage;
   /** look/subject references, not literal frames (e.g. the character sheet) */
   references?: VideoImage[];
+  /** the prompt already says which attached image is what (the director's REFERENCES section): add no list of its own */
+  refsInPrompt?: boolean;
 }
 
 interface CommonResult {
@@ -132,6 +136,11 @@ export class UnsupportedError extends Error {
 export class ProviderError extends Error {
   status?: number;
   retryable: boolean;
+  /** tokens the vendor billed for a call that still failed (e.g. Claude stopped at max_tokens) */
+  tokensIn?: number;
+  tokensOut?: number;
+  /** what the failed call cost, set by the shared provider code so the run's spend counts it */
+  costUsd?: number;
   constructor(message: string, status?: number, retryable = false) {
     super(message);
     this.name = "ProviderError";

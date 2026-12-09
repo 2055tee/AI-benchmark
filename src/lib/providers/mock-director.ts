@@ -1,5 +1,9 @@
 import { rngFrom } from "./mock";
 
+/** The director's margin for slow video models (script.ts ACTION_MARGIN): an honest mock times its actions to fit it. */
+const MARGIN = 1.2;
+const honest = (screenSec: number) => Math.floor((screenSec / MARGIN) * 10) / 10;
+
 /**
  * Mock answers for the Director pipeline's structured calls (schema names start with "director_").
  * The runner passes what the answer must line up with in `meta.director`.
@@ -19,6 +23,8 @@ export interface DirectorMockContext {
   shotIds?: string[];
   /** sheet */
   name?: string;
+  /** scene rewrite (step 9): the scene's shots as they are now, and how many open notes it has */
+  scene?: { shots: { id: string; steps: { sec: number; what: string }[]; characterIds: string[] }[]; notes: number };
   /** edit: the script's planned cut */
   editIn?: number;
   screenSec?: number;
@@ -47,6 +53,8 @@ export function directorMockObject(schemaName: string, ctx: DirectorMockContext,
       const per = range.min;
       const screen = Math.round((total / n) * 10) / 10;
       const prod = (ctx.product ?? "the product").split(/\s+/).slice(0, 4).join(" ");
+      // [[mockslow:script]] in the product: a story whose actions need far more time than the ad has (the run stops)
+      const timed = (screenSec: number) => (/\[\[mockslow:script\]\]/.test(ctx.product ?? "") ? screenSec * 1.5 : honest(screenSec));
       const nChars = Math.max(1, ctx.uploads?.characters ?? 1);
       const nLocs = Math.max(1, ctx.uploads?.locations ?? 1);
       const beats = ["hook", "build", "payoff", "close"] as const;
@@ -70,22 +78,23 @@ export function directorMockObject(schemaName: string, ctx: DirectorMockContext,
           wardrobe: "oversized cream knit sweater, grey joggers",
           keyFeatures: ["short curly black hair", "warm brown skin", "cream knit sweater", "small gold hoop earrings"],
         })),
-        locations: Array.from({ length: nLocs }, (_, i) => ({ id: `l${i + 1}`, name: ["sunlit apartment kitchen", "small city balcony"][i] ?? `location ${i + 1}`, description: "white tiles, oak counter, plants on the windowsill", timeOfDay: "early morning, low warm sun", layout: "door on the left wall; a long oak counter along the back wall under the window; the fridge on the right; clear floor in front of the counter", lighting: "low warm sun through the back window, soft bounce from the white tiles" })),
+        locations: Array.from({ length: nLocs }, (_, i) => ({ id: `l${i + 1}`, name: ["sunlit apartment kitchen", "small city balcony"][i] ?? `location ${i + 1}`, description: "white tiles, oak counter, plants on the windowsill", timeOfDay: "early morning, low warm sun", layout: "door on the left wall; a long oak counter along the back wall under the window; the fridge on the right; clear floor in front of the counter", lighting: "low warm sun through the back window, soft bounce from the white tiles", spots: ["counter | the long oak counter | medium view across the counter toward the window, the fridge at the right edge", "fridge | the fridge | medium view of the fridge from the counter, the door on the left"] })),
         props: [{ id: "p1", name: "ceramic mug", description: "matte white ceramic mug", hero: rng.next() > 0.5 }],
+        avoid: ["a bottle held by the neck"],
         shots: Array.from({ length: n }, (_, i) => ({
           id: `s${i + 1}`,
           beat: beats[Math.min(beats.length - 1, Math.floor((i * beats.length) / n))],
           durationSec: per,
           screenSec: i === n - 1 ? Math.min(per, screen + 1) : screen,
           editIn: i === n - 1 ? 0 : Math.min(1, per - screen),
-          actionSec: i === n - 1 ? Math.min(per, screen + 1) : screen,
+          actionSec: timed(i === n - 1 ? Math.min(per, screen + 1) : screen),
           locationId: `l${(i % nLocs) + 1}`,
+          spotId: "counter",
           characterIds: i === n - 1 ? [] : ["c1"],
           propIds: i === 1 ? ["p1"] : [],
           productVisible: i >= n - 2,
           action: ["Maya reaches out and silences the alarm, then sits up.", "Maya pours from the bottle into the mug and takes a sip.", "Maya smiles as the sun hits her face.", "The bottle stands on the counter as light sweeps across it."][i % 4],
           blocking: "Maya stands at the oak counter facing the window, the bottle on the counter at her right hand; camera at the fridge looking across her left shoulder",
-          performance: i === n - 1 ? "" : "Maya's eyes widen slightly, her brows lift, a slow closed-mouth smile spreads and her shoulders relax as she breathes out",
           camera: { angle: ["high angle", "eye level", "low angle", "eye level"][i % 4], lens: ["63° FOV", "47° FOV", "29° FOV", "12° FOV"][i % 4], framing: ["medium shot", "medium close-up", "close-up", "tight product close-up"][i % 4], movement: ["static", "slow push-in", "pan right", "slow orbit left"][i % 4] },
           lighting: "low warm morning sun from window left, soft bounce fill",
           sound: ["alarm buzzing, sheets rustling", "liquid pouring, ceramic clink", "birds outside, soft exhale", "quiet room tone"][i % 4],
@@ -94,11 +103,9 @@ export function directorMockObject(schemaName: string, ctx: DirectorMockContext,
           cutToNext: i === n - 1 ? "none" : CUTS[i % CUTS.length],
           cutNote: i === n - 1 ? "" : "the hand movement carries across the cut",
           storyboardBeatIds: beatsOf(i),
-          inFrame: "the long oak counter under the window, the bottle standing on it at her right hand",
-          productLook: i >= n - 2 ? "matte green glass bottle with a gold screw cap and a cream paper label, upright on the counter" : "",
-          cutBridge: i === n - 1 ? "" : "same oak counter, bottle at her right hand, her cream sweater, low warm sun from the window",
-          actingTask: i === n - 1 ? [] : ["c1 | start the day without a fuss | she wants a calm morning | get the bottle open before the light changes | she is still half asleep | checks the label, then the cap, and steadies the bottle with both hands"],
           foley: i === 1 ? ["1.2 | liquid pours into the ceramic mug, then a soft clink"] : [],
+          // the action timed in steps that add up to actionSec (two halves when there is room for two)
+          actionSteps: ((a: number) => (a >= 2 ? [`${a / 2} | she reaches out`, `${a / 2} | she settles back`] : [`${a} | she reaches out`]))(timed(i === n - 1 ? Math.min(per, screen + 1) : screen)),
         })),
       };
     }
@@ -118,22 +125,23 @@ export function directorMockObject(schemaName: string, ctx: DirectorMockContext,
         fix: fail ? `Fix: ${items[bad]}` : "",
       };
     }
-    case "director_sceneprompt":
-      return { beats: (ctx.shotIds ?? ["s1"]).map((id, i) => `Beat ${i + 1} (${id}), ${i * 2}-${i * 2 + 2} s: the camera flows on from the previous framing; the person works the task at the counter. Frame holds: the bottle on the counter at her right hand.`).join("\n") };
     case "director_edit":
       return { segments: [{ editIn: ctx.editIn ?? 0.5, screenSec: (ctx.screenSec ?? 2) * 1.2 }], reason: "starts on the motion and ends after the action lands" };
     case "director_pick":
       return { better: rng.next() < 0.5 ? "A" : "B", reason: "Gets more checklist items right." };
-    case "director_breakdown":
+    case "director_scenefix": {
+      // the scene's shots with the first step made simpler (one object per hand), the rest kept
+      const shots = ctx.scene?.shots ?? [];
       return {
-        shots: (ctx.shotIds ?? ["s1"]).map((shotId, i, all) => ({
-          shotId,
-          keyframePrompt: `First frame of ${shotId}: the woman from the reference in the sunlit kitchen from the reference, holding the product from the reference, medium shot, warm low morning light.`,
-          videoPrompt: `The woman from the first frame raises the bottle, pours into the mug and sips, then lowers it and looks to the window. Slow push-in. Ambient kitchen sounds.`,
-          continuityIn: i === 0 ? "" : "bottle in her right hand, facing frame left",
-          continuityOut: i === all.length - 1 ? "" : "her hand moves toward the mug as the shot ends",
+        shots: shots.map((sh) => ({
+          id: sh.id,
+          actionSteps: sh.steps.map((st, i) => (i === 0 ? `${st.sec} | ${st.what.replace(/[.\s]+$/, "")}, one object in each hand` : `${st.sec} | ${st.what}`)),
+          characterIds: sh.characterIds,
         })),
+        summary: "Made the first step simpler: one object in each hand, so the hands stay clean.",
+        notesUsed: ctx.scene?.notes ? [1] : [],
       };
+    }
     default:
       throw new Error(`No director mock for ${schemaName}`);
   }

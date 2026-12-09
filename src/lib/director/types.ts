@@ -22,14 +22,39 @@ export interface DirectorConfig {
   /** regenerations allowed after a failed check (the user's rule: one) */
   maxRegenerations: number;
   /**
+   * Make a video take again automatically when it fails the video check. Off (and undefined on older runs) since
+   * 2026-12-08, the user's rule: a failed take is kept and flagged, and the human review decides what to re-roll.
+   * Image checks still regenerate once (maxRegenerations).
+   */
+  retryVideo?: boolean;
+  /**
    * "scene" (default since 2026-12-01): shots in one place and moment are generated as ONE continuous take;
    * "shot": one clip per shot (runs made before scenes have no value here, which means "shot").
    */
   unit?: "shot" | "scene";
   /** longest take the video model makes in scene mode (seconds) */
   sceneMaxSec?: number;
-  /** add the short craft text (craft.ts) to every video prompt; undefined (older runs) means yes. Off = the same prompt without it, to compare. */
-  useCraftText?: boolean;
+  /**
+   * The reviewer's rewrites of shots' actions, by shot id (added 2026-12-08). The stored script stays as the
+   * director wrote it; these are applied over it wherever the run loads its script, so re-rolls use them.
+   * Only the steps and the cast change: timing (screen time, clip length) stays, so the scenes keep their ids.
+   */
+  scriptEdits?: Record<string, ShotEdit>;
+}
+
+/** One shot as the reviewer rewrote it (see DirectorConfig.scriptEdits). */
+export interface ShotEdit {
+  /** every action of the shot, in order, with its natural length in seconds */
+  actionSteps: { sec: number; what: string }[];
+  /** the people in the shot (character ids of the script) */
+  characterIds: string[];
+  editedAt: number;
+  /** who wrote it: the reviewer by hand, or the director from the reviewer's notes ("Rewrite with the director") */
+  by?: "reviewer" | "director";
+  /** the director's own words on what it changed and why (by: "director") */
+  summary?: string;
+  /** the notes (ids) the director's rewrite now covers */
+  notesUsed?: string[];
 }
 
 export interface EstimateLine {
@@ -48,3 +73,35 @@ export type RefKind = "character" | "product" | "location" | "prop";
 
 export const DIRECTOR_PHASES = ["script", "references", "breakdown", "keyframes", "video", "stitch", "review"] as const;
 export type DirectorPhase = (typeof DIRECTOR_PHASES)[number];
+
+/** A box on the frame, as fractions (0..1) of its width and height. */
+export interface NoteBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** A reference image a reviewer attached to a note (e.g. the correct product photo). */
+export interface NoteRef {
+  /** file name in data/media */
+  path: string;
+  mime: string;
+  /** what it shows, e.g. "the product" or "the girl's school bag" */
+  label: string;
+  /** "scene": only this scene's re-makes; "all": every scene's re-makes from now on */
+  scope: "scene" | "all";
+}
+
+/** What a scene note points at, beyond its text (stored as JSON on director_notes.detail). */
+export interface NoteDetail {
+  /** the moment in the scene's own generated clip (not the ad's time) */
+  clipTimeSec?: number;
+  /** the clip the reviewer marked */
+  clipPath?: string;
+  /** the wrong spot, drawn on the frame */
+  box?: NoteBox;
+  /** that frame with the box drawn in red (made by the server) */
+  framePath?: string;
+  ref?: NoteRef;
+}

@@ -1,11 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mediaDir } from "@/lib/db/client";
 import { findFfmpeg, mediaPath } from "@/lib/media";
-import { probeVideo } from "@/lib/endcard";
+import { probeVideo, readLogo } from "@/lib/endcard";
+import type { AssetImage, Brief } from "@/lib/pipeline/types";
 import type { CutType, Grade } from "./schemas";
+import type { NoteBox } from "./types";
+import { PACKSHOT_SEC } from "./script";
 
 /**
  * The colour grade filters (ffmpeg). Mild on purpose: they unify takes from different generations
@@ -155,6 +158,78 @@ export async function stitchWithCuts(clips: StitchClip[], aspectRatio: string, g
   }
 }
 
+// ------------------------------------------------------------------ closing product shot from the client's photo
+
+/** A product photo must be at least this wide for the closing shot: a smaller one looks soft on a 1280 px frame. */
+export const PACKSHOT_MIN_WIDTH = 1000;
+
+/** Width and height of an image in data/media; null when ffmpeg is missing or cannot read it. */
+export function imageSize(name: string): { width: number; height: number } | null {
+  const bin = findFfmpeg();
+  if (!bin) return null;
+  const p = probeVideo(bin, mediaPath(name));
+  return p ? { width: p.width, height: p.height } : null;
+}
+
+/**
+ * The client's product photo for the closing product shot, or null: the first product photo of the brief,
+ * when it is at least PACKSHOT_MIN_WIDTH wide. Decided once, when a Director run starts (it changes the shots' length budget).
+ */
+export function packshotPhoto(brief: Brief): AssetImage | null {
+  const img = brief.assets?.product?.images?.[0];
+  if (!img) return null;
+  const size = imageSize(img.path);
+  return size && size.width >= PACKSHOT_MIN_WIDTH ? { path: img.path, mime: img.mime } : null;
+}
+
+/**
+ * Appends the closing product shot to the stitched ad: the client's real photo (never generated), a slow
+ * push-in over `seconds`, graded like the ad, entered with a short dissolve from the last shot; its sound is
+ * the last shot's sound fading out. Returns the new media name. Throws with a readable reason when it cannot.
+ */
+export async function appendPackshot(videoName: string, photo: AssetImage, grade?: Grade, seconds = PACKSHOT_SEC): Promise<string> {
+  const bin = findFfmpeg();
+  if (!bin) throw new Error("ffmpeg is not installed");
+  const video = probeVideo(bin, mediaPath(videoName));
+  if (!video) throw new Error("could not read the stitched video");
+  const src = mediaPath(photo.path);
+  if (!fs.existsSync(src)) throw new Error("the product photo is missing from data/media");
+  const W = video.width - (video.width % 2);
+  const H = video.height - (video.height % 2);
+  const fps = Math.round(video.fps) || 24;
+  const fade = Math.min(0.4, video.duration / 2);
+  // a photo close to the frame's shape fills it (a little is cropped); any other photo sits whole on a blurred,
+  // enlarged copy of itself (a studio shot on white gets a white frame, a scene photo a soft version of its scene)
+  const aspect = readLogo(bin, src)?.aspect ?? W / H;
+  const fill = Math.abs(aspect / (W / H) - 1) < 0.2;
+  const cover = `scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1`;
+  const place = fill
+    ? `[1:v]${cover}[pl]`
+    : `[1:v]split[p1][p2];[p1]${cover},gblur=sigma=40,eq=brightness=-0.03[pbg];[p2]scale=${W}:${H}:force_original_aspect_ratio=decrease,setsar=1[pfg];[pbg][pfg]overlay=(W-w)/2:(H-h)/2[pl]`;
+  const frames = Math.round(seconds * fps);
+  // the push-in runs on a 3x frame so it moves smoothly instead of stepping a pixel at a time
+  const push = `scale=${W * 3}:${H * 3},zoompan=z='1+0.06*on/${frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${W}x${H}:fps=${fps}`;
+  const f = [
+    // the stitched ad already starts at 0; resetting its timestamps here shortens some files
+    `[0:v]scale=${W}:${H},setsar=1,fps=${fps},settb=AVTB,format=yuv420p[v0]`,
+    place,
+    `[pl]${push}${grade ? `,${GRADE_FILTER[grade] ?? ""}` : ""},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[ps]`,
+    `[v0][ps]xfade=transition=fade:duration=${fade.toFixed(2)}:offset=${(video.duration - fade).toFixed(3)}[v]`,
+    video.hasAudio ? `[0:a]aresample=48000,aformat=channel_layouts=stereo[a0]` : `anullsrc=r=48000:cl=stereo,atrim=duration=${video.duration.toFixed(3)}[a0]`,
+    `anullsrc=r=48000:cl=stereo,atrim=duration=${seconds}[a1]`,
+    `[a0][a1]acrossfade=d=${fade.toFixed(2)}[a]`,
+  ];
+  const name = `${randomUUID()}.mp4`;
+  await run(bin, [
+    "-i", mediaPath(videoName),
+    "-framerate", String(fps), "-loop", "1", "-t", String(seconds), "-i", src,
+    "-filter_complex", f.join(";"),
+    "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+    path.join(mediaDir(), name),
+  ]);
+  return name;
+}
+
 /**
  * Frames of a clip for the editor to look at: `fps` frames per second, small, with their times.
  * Returns [] when ffmpeg is missing or the clip cannot be read.
@@ -177,4 +252,21 @@ export async function clipFrames(name: string, fps = 4, width = 320): Promise<{ 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/**
+ * One frame of a clip at `t` seconds, with the reviewer's box drawn in red, saved to data/media (JPEG).
+ * It shows the checker what was wrong in the last version. Returns the media name, or null when ffmpeg cannot.
+ */
+export function markedFrame(clipName: string, t: number, box?: NoteBox): string | null {
+  const bin = findFfmpeg();
+  if (!bin || !fs.existsSync(mediaPath(clipName))) return null;
+  const f = (v: number) => Math.min(1, Math.max(0, v)).toFixed(4);
+  const draw = box ? `,drawbox=x=iw*${f(box.x)}:y=ih*${f(box.y)}:w=iw*${f(box.w)}:h=ih*${f(box.h)}:color=red:t=6` : "";
+  const name = `${randomUUID()}.jpg`;
+  const r = spawnSync(bin, ["-hide_banner", "-loglevel", "error", "-y", "-ss", Math.max(0, t).toFixed(2), "-i", mediaPath(clipName), "-frames:v", "1", "-vf", `scale=960:-2${draw}`, "-q:v", "3", path.join(mediaDir(), name)], {
+    timeout: 20_000,
+    windowsHide: true,
+  });
+  return r.status === 0 && fs.existsSync(path.join(mediaDir(), name)) ? name : null;
 }

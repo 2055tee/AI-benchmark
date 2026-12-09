@@ -207,7 +207,23 @@ export const directorNotes = sqliteTable(
     text: text("text").notNull(),
     status: text("status").notNull().default("open"), // open|rerolling|rerolled|failed
     rerollKey: text("reroll_key"),
+    /** JSON NoteDetail (director/types.ts): the moment in the scene's clip, the marked box, the marked frame, a reference image */
+    detail: text("detail").notNull().default("{}"),
     createdAt: integer("created_at").notNull(),
   },
   (t) => [index("dn_run").on(t.runId)],
 );
+
+/** The video editor's project for one Director run (id = the run's id): its document, uploads and renders. */
+export const editorProjects = sqliteTable("editor_projects", {
+  id: text("id").primaryKey(),
+  runId: text("run_id").notNull(),
+  /** JSON EditDoc (lib/editor/timeline.ts) */
+  doc: text("doc").notNull(),
+  /** JSON [{ path, kind: "video" | "audio", name }]: files uploaded into this project */
+  bin: text("bin").notNull().default("[]"),
+  /** JSON [{ version, path, seconds, createdAt }] */
+  renders: text("renders").notNull().default("[]"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
