@@ -1,5 +1,11 @@
 # AdPipe Bench
 
+> **Coming back to this project? Start with [`docs/KNOWLEDGE.md`](docs/KNOWLEDGE.md)**: what was built, what works,
+> what doesn't, what gives better ads and why, the run archive and next steps (MVP wrap-up, 2026-12-12).
+> The main pipeline is now the **Director pipeline** (`/director`). The rest of this README describes the original
+> benchmark app ("Legacy pipeline") and is partly out of date: the stack is now Next.js 16 and there are 167 unit tests.
+> Mock mode is on.
+
 A benchmark website for AI **advertisement-creation pipelines**. It compares OpenAI, Claude (Anthropic) and Gemini (Google) at every stage of the pipeline, and assembles full end-to-end pipelines where each stage can use a different vendor's model. **Humans are the only judges**: there is no LLM-as-judge anywhere.
 
 ```
