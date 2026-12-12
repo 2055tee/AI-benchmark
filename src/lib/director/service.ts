@@ -11,13 +11,14 @@ import { monthlyRealSpend } from "@/lib/pipeline/repo";
 import { getBrief } from "@/lib/pipeline/service";
 import { PlanError } from "@/lib/pipeline/planner";
 import type { Brief } from "@/lib/pipeline/types";
-import { PANELS_PER_SHEET, modelIds, restitchDirector, type RerollMode, rerollShot, rerollUnit, rewriteScene, startDirector, isDirectorActive, stepOutput, type Choice, type ClipOutput, type StitchOutput } from "./runner";
+import { PANELS_PER_SHEET, modelIds, restitchDirector, type RerollMode, rerollShot, rerollUnit, reviewScene, beatOptions, startDirector, isDirectorActive, stepOutput, type Choice, type ClipOutput, type StitchOutput } from "./runner";
 import { MAX_SHOTS, applyScriptEdits, castFromSteps, firstShotId, shotRange, unitsOf, type Scene } from "./script";
 import { markedFrame, packshotPhoto } from "./stitch";
 import { REFERENCES_SLOT, takePrompt } from "./assemble";
 import { panelLine } from "./prompts";
 import type { Breakdown, DirectorScript, ScriptShot } from "./schemas";
-import type { DirectorConfig, DirectorEstimate, DirectorStyle, DirectorVendors, NoteBox, NoteDetail, NoteRef, ShotEdit } from "./types";
+import type { DirectorConfig, DirectorEstimate, DirectorStyle, DirectorVendors, FixChoice, NoteBox, NoteDetail, NoteRef, ShotEdit } from "./types";
+import { applyChoices } from "./scenefix";
 
 export interface DirectorRequest {
   briefId: string;
@@ -305,6 +306,15 @@ export function directorSnapshot(runId: string) {
         const rerolls = notes.filter((n) => n.shotId === shot.id).map((n) => ({ noteId: n.id, keyframe: checked(`reroll:${n.id}:keyframe:${firstShotId(shot)}`) }));
         const videoChecks = stepView.filter((x) => x.step === "videocheck" && x.item === shot.id).map((x) => ({ key: x.key, status: x.status, items: x.output?.items ?? [], fix: x.output?.fix ?? "", error: x.error }));
         const oldPlan = breakdown || stepView.some((x) => x.key.startsWith("sceneprompt:"));
+        // what a re-roll of this scene costs, from what its last take really cost (a new panel adds its image and check)
+        const lastOf = (f: (x: (typeof stepView)[number]) => boolean) => [...stepView].reverse().find((x) => x.status === "success" && f(x))?.costUsd ?? 0;
+        const opener = firstShotId(shot);
+        const panelRe = new RegExp(`(^|:)keyframe:${opener}:(image|check):`);
+        const panelUsd = lastOf((x) => panelRe.test(x.key) && x.key.includes(":image:")) + lastOf((x) => panelRe.test(x.key) && x.key.includes(":check:"));
+        const rerollEstimate = {
+          video: lastOf((x) => x.step === "video" && x.item === shot.id) + lastOf((x) => x.step === "videocheck" && x.item === shot.id) + lastOf((x) => x.step === "edit" && x.item === shot.id),
+          panel: panelUsd || 0.17,
+        };
         return {
           shot,
           scene: (shot as Scene).shotIds ? { shotIds: (shot as Scene).shotIds } : null,
@@ -318,6 +328,7 @@ export function directorSnapshot(runId: string) {
           videos: videos.map((v) => ({ key: v.key, attempt: v.attempt, status: v.status, error: v.error, output: v.output as ClipOutput | null, prompt: v.prompt, costUsd: v.costUsd, reroll: v.key.startsWith("reroll:") })),
           currentClip: (current?.output as ClipOutput | undefined) ?? null,
           videoChecks,
+          rerollEstimate,
           edit: current?.output ? ([...stepView].reverse().find((x) => x.key.startsWith(`edit:${shot.id}:${(current.output as ClipOutput).path}`) && x.status === "success")?.output ?? null) : null,
         };
       })
@@ -492,6 +503,8 @@ export function revertSceneScript(runId: string, unitId: string) {
   const edits = { ...(cfg.scriptEdits ?? {}) };
   for (const id of shotIds) delete edits[id];
   getDb().update(directorRuns).set({ config: JSON.stringify({ ...cfg, scriptEdits: edits }) }).where(eq(directorRuns.id, runId)).run();
+  // notes the rewrite covered go back into the take
+  getDb().update(directorNotes).set({ status: "open" }).where(and(eq(directorNotes.runId, runId), eq(directorNotes.shotId, unitId), eq(directorNotes.status, "scripted"))).run();
   return { ok: true };
 }
 
@@ -501,10 +514,68 @@ export function rerollScene(runId: string, unitId: string, mode: RerollMode) {
   rerollUnit(runId, unitId, mode);
 }
 
-/** "Rewrite with the director": one short Claude call rewrites the scene's steps and saves them (no image or video). */
-export function rewriteSceneScript(runId: string, unitId: string, ask = "") {
+/** "Fix scene": one short Claude call compares the scene's notes and failed checks with its script (nothing saved yet). */
+export function fixScene(runId: string, unitId: string, ask = "") {
   sceneOf(runId, unitId);
-  rewriteScene(runId, unitId, ask);
+  reviewScene(runId, unitId, ask);
+}
+
+/** "Fix scene", one issue: judge the reviewer's own version of a step, or make new options (one short call). */
+export function fixOptions(runId: string, unitId: string, issueId: string, mine = "") {
+  const { cfg } = sceneOf(runId, unitId);
+  const fix = cfg.sceneFixes?.[unitId];
+  if (!fix?.issues.some((i) => i.id === issueId)) throw new PlanError("This choice is gone; run Fix scene again");
+  beatOptions(runId, unitId, issueId, mine);
+}
+
+/** Drops a scene's "Fix scene" proposal without changing the script. */
+export function discardSceneFix(runId: string, unitId: string) {
+  const { cfg } = sceneOf(runId, unitId);
+  const fixes = { ...(cfg.sceneFixes ?? {}) };
+  delete fixes[unitId];
+  getDb().update(directorRuns).set({ config: JSON.stringify({ ...cfg, sceneFixes: fixes }) }).where(eq(directorRuns.id, runId)).run();
+  return { ok: true };
+}
+
+/**
+ * "Fix scene", the reviewer's choices: each chosen option replaces its step in the scene's script (timing stays).
+ * A note the new script now covers is marked "scripted", so it no longer goes into the take's prompt or its check
+ * (the script beat does). With reroll, the scene is then made again (paid: a new take). Free otherwise.
+ */
+export function applySceneFix(runId: string, unitId: string, choices: FixChoice[], reroll: RerollMode | null) {
+  const { cfg, raw, shotIds } = sceneOf(runId, unitId);
+  const fix = cfg.sceneFixes?.[unitId];
+  if (!fix) throw new PlanError("There is no Fix scene proposal for this scene; run Fix scene first");
+  if (fix.pending) throw new PlanError("New options are still being made");
+  const script = applyScriptEdits(raw, cfg.scriptEdits);
+  const shots = shotIds.map((id) => script.shots.find((x) => x.id === id)).filter((x): x is ScriptShot => !!x);
+  let result: ReturnType<typeof applyChoices>;
+  try {
+    result = applyChoices(shots.map((sh) => ({ id: sh.id, steps: sh.actionSteps })), fix, choices);
+  } catch (e) {
+    throw new PlanError((e as Error).message);
+  }
+  const edits: Record<string, ShotEdit> = { ...(cfg.scriptEdits ?? {}) };
+  const byDirector = choices.some((c) => typeof c.pick === "number");
+  const noteIds = [...new Set(result.used.map((i) => i.noteId).filter((x): x is string => !!x))];
+  for (const [id, steps] of Object.entries(result.steps)) {
+    const sh = shots.find((x) => x.id === id)!;
+    edits[id] = {
+      actionSteps: steps,
+      characterIds: castFromSteps(raw.characters, steps, sh.characterIds),
+      editedAt: Date.now(),
+      by: byDirector ? "director" : "reviewer",
+      summary: byDirector ? fix.summary : undefined,
+      notesUsed: noteIds,
+    };
+  }
+  const fixes = { ...(cfg.sceneFixes ?? {}) };
+  delete fixes[unitId];
+  const db = getDb();
+  db.update(directorRuns).set({ config: JSON.stringify({ ...cfg, scriptEdits: edits, sceneFixes: fixes }) }).where(eq(directorRuns.id, runId)).run();
+  if (noteIds.length) db.update(directorNotes).set({ status: "scripted" }).where(and(eq(directorNotes.runId, runId), inArray(directorNotes.id, noteIds))).run();
+  if (reroll) rerollUnit(runId, unitId, reroll);
+  return { ok: true, changed: Object.keys(result.steps).length, scripted: noteIds.length };
 }
 
 export function restitch(runId: string) {

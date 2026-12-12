@@ -25,6 +25,9 @@ export interface DirectorMockContext {
   name?: string;
   /** scene rewrite (step 9): the scene's shots as they are now, and how many open notes it has */
   scene?: { shots: { id: string; steps: { sec: number; what: string }[]; characterIds: string[] }[]; notes: number };
+  /** Fix scene, one issue: the step number and the reviewer's own version of it ("" = new options) */
+  step?: number;
+  mine?: string;
   /** edit: the script's planned cut */
   editIn?: number;
   screenSec?: number;
@@ -129,17 +132,31 @@ export function directorMockObject(schemaName: string, ctx: DirectorMockContext,
       return { segments: [{ editIn: ctx.editIn ?? 0.5, screenSec: (ctx.screenSec ?? 2) * 1.2 }], reason: "starts on the motion and ends after the action lands" };
     case "director_pick":
       return { better: rng.next() < 0.5 ? "A" : "B", reason: "Gets more checklist items right." };
-    case "director_scenefix": {
-      // the scene's shots with the first step made simpler (one object per hand), the rest kept
-      const shots = ctx.scene?.shots ?? [];
+    case "director_scenereview": {
+      // note 1 against step 1 of the first shot (one option); step 2 too hard for the model (three options)
+      const sh = ctx.scene?.shots[0];
+      if (!sh) return { issues: [], lookNotes: [], summary: "Nothing to change." };
+      const issues = [];
+      if (ctx.scene?.notes) issues.push({ shot: sh.id, step: 1, kind: "contradiction", note: 1, why: "The note wants another person to do this step.", options: [[`${sh.steps[0].sec} | ${sh.steps[0].what.replace(/[.s]+$/, "")}, as the note asks`]] });
+      if (sh.steps.length > 1)
+        issues.push({
+          shot: sh.id,
+          step: 2,
+          kind: "hard",
+          note: 0,
+          why: "Two objects in one hand: the model merges them.",
+          options: [["1.5 | She carries one bottle in each hand"], ["1 | She sets one bottle down", "1 | She picks up the other"], ["1.5 | The moment happens off screen"]],
+        });
+      return { issues, lookNotes: ctx.scene?.notes && ctx.scene.notes > 1 ? [2] : [], summary: "One note clashes with the script; one step is too hard for the video model." };
+    }
+    case "director_beatoptions": {
+      const mine = (ctx.mine ?? "").trim();
+      if (mine && !/pinch|back of/i.test(mine)) return { hard: false, why: "", options: [[`1.5 | ${mine}`]] };
+      const n = rng.int(1, 9999);
       return {
-        shots: shots.map((sh) => ({
-          id: sh.id,
-          actionSteps: sh.steps.map((st, i) => (i === 0 ? `${st.sec} | ${st.what.replace(/[.\s]+$/, "")}, one object in each hand` : `${st.sec} | ${st.what}`)),
-          characterIds: sh.characterIds,
-        })),
-        summary: "Made the first step simpler: one object in each hand, so the hands stay clean.",
-        notesUsed: ctx.scene?.notes ? [1] : [],
+        hard: !!mine,
+        why: mine ? "A precise hand action while holding something: the model fumbles it." : "",
+        options: [[`1.5 | She bumps the door shut with her hip (${n})`], [`1.5 | The door swings shut as she turns (${n})`], [`1.5 | She walks out of frame; the door closes off screen (${n})`]],
       };
     }
     default:

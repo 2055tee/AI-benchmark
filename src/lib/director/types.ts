@@ -40,7 +40,53 @@ export interface DirectorConfig {
    * Only the steps and the cast change: timing (screen time, clip length) stays, so the scenes keep their ids.
    */
   scriptEdits?: Record<string, ShotEdit>;
+  /** "Fix scene" proposals waiting for the reviewer's choices, by scene id (added 2026-12-11) */
+  sceneFixes?: Record<string, SceneFix>;
 }
+
+/** A step as the script holds it. */
+export interface FixStep {
+  sec: number;
+  what: string;
+}
+
+/**
+ * One step of a scene that must change before the next take: a note against the script ("contradiction", one
+ * option), or a step the video model cannot do ("hard", three options and more on request).
+ */
+export interface FixIssue {
+  id: string;
+  shotId: string;
+  /** the step's number in its shot (1..) when the issue was found */
+  step: number;
+  /** the step's text then: applying refuses when the script has changed since */
+  beat: string;
+  kind: "contradiction" | "hard";
+  /** the note it comes from (none: from the video check or the reviewer's request) */
+  noteId?: string;
+  why: string;
+  /** the current choices; each replaces the one step */
+  options: FixStep[][];
+  /** every option shown before this round (so "more options" never repeats them) */
+  seen: string[];
+  /** how many rounds of options there have been */
+  rounds: number;
+  /** the reviewer's own version and the verdict on it */
+  mine?: { text: string; hard: boolean; why: string; steps: FixStep[] };
+}
+
+export interface SceneFix {
+  createdAt: number;
+  summary: string;
+  issues: FixIssue[];
+  /** notes about looks only: they stay notes for the take */
+  lookNoteIds: string[];
+  /** the issue whose options are being made now, if any */
+  pending?: string;
+}
+
+/** The reviewer's answer to one issue. */
+export type FixChoice = { issueId: string; pick: number } | { issueId: string; pick: "mine" } | { issueId: string; pick: "keep" };
 
 /** One shot as the reviewer rewrote it (see DirectorConfig.scriptEdits). */
 export interface ShotEdit {

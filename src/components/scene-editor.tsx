@@ -353,7 +353,7 @@ export function SceneEditor({
                 >
                   <span className="mt-0.5 rounded bg-sky-500 px-1 text-[10px] font-semibold text-black">{i + 1}</span>
                   <span className="flex-1">
-                    <span className="text-muted">{n.detail?.clipTimeSec != null ? `@ ${n.detail.clipTimeSec}s` : "no moment"}{n.status !== "open" ? ` · ${n.status === "rerolled" ? "made a take" : n.status}` : ""} </span>
+                    <span className="text-muted">{n.detail?.clipTimeSec != null ? `@ ${n.detail.clipTimeSec}s` : "no moment"}{n.status !== "open" ? ` · ${n.status === "rerolled" ? "made a take" : n.status === "scripted" ? "in the script" : n.status}` : ""} </span>
                     <span className="whitespace-pre-wrap text-slate-200">{n.text}</span>
                   </span>
                 </button>

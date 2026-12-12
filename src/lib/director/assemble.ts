@@ -93,6 +93,7 @@ export function takePrompt(inp: TakeInput): string {
 
   const avoid = [
     "subtitles, captions or any added text",
+    "a camera or phone screen overlay (viewfinder frame, settings numbers, icons)",
     "people who are not in the references, or the same person twice",
     "the product changing shape, colour, logo or label",
     "the set changing or morphing",

@@ -369,7 +369,18 @@ Return JSON: items [{item, ok, note}] and fix.`;
 
 // ------------------------------------------------------------------ step 1b: the director fixes the timing of its own draft
 
-// ------------------------------------------------------------------ step 9: the director rewrites a scene that failed because of its script
+// ------------------------------------------------------------------ step 9: "Fix scene" (the reviewer's notes against the script)
+
+/** What video models get wrong, from our own runs (Omni, Seedance). A step that needs one of these is "hard". */
+export const HARD_FOR_VIDEO = [
+  "two or more objects held in one hand (a pinch of two bottles, a stack)",
+  "a hand doing something precise while it holds something (pushing a door with the back of a hand that holds a bottle)",
+  "finger-level detail (counting fingers, twisting a small cap, a precise grip)",
+  "an object handed between people inside a busy beat",
+  "an object that appears without being taken from a place the viewer sees",
+  "the place changing inside one take (fridge, then table)",
+  "more than one action at once in the same step",
+];
 
 export interface SceneFixInput {
   sceneId: string;
@@ -381,14 +392,13 @@ export interface SceneFixInput {
   after?: { id: string; startState: string };
   /** the reviewer's open notes on the scene, numbered 1.. */
   notes: { text: string; where: string }[];
-  /** the video check's failed items for the scene's current take */
-  failed: string[];
-  /** the reviewer's own words for this rewrite ("" when none) */
+  /** the video check's failed items: the scene's latest take first, then the take before it */
+  failed: { take: string; items: string[] }[];
+  /** the reviewer's own words ("" when none) */
   ask: string;
 }
 
-/** One short call: new steps (and people) for the shots of one scene. Its answer goes straight into the run's script edits. */
-export function sceneFixPrompt(x: SceneFixInput): string {
+function sceneBlock(x: SceneFixInput): string {
   const shots = x.shots
     .map((sh) => {
       const hold = Math.round((sh.screenSec / ACTION_MARGIN) * 10) / 10;
@@ -403,32 +413,101 @@ export function sceneFixPrompt(x: SceneFixInput): string {
     })
     .join("\n\n");
   const around = [x.before ? `Before the scene, shot ${x.before.id} ends: ${clipWords(x.before.endState, 40)}` : "", x.after ? `After the scene, shot ${x.after.id} starts: ${clipWords(x.after.startState, 40)}` : ""].filter(Boolean).join("\n");
-  const notes = x.notes.length ? x.notes.map((n, i) => `${i + 1}. ${n.text}${n.where ? ` (${n.where})` : ""}`).join("\n") : "(none)";
-  return `A video take of scene ${x.sceneId} came out wrong, and the cause is in the script. Rewrite what happens in the scene so a video model can film it.
+  return `THE AD: ${x.logline}
 
-THE AD: ${x.logline}
-
-PEOPLE (characterIds are these ids): ${x.characters.map((c) => `${c.id} ${c.name} (${clipWords(c.role, 8)})`).join("; ")}
+PEOPLE: ${x.characters.map((c) => `${c.name} (${clipWords(c.role, 8)})`).join("; ")}
 
 SCENE ${x.sceneId}
 ${shots}
-${around ? `\n${around}\n` : ""}
+${around ? `\n${around}\n` : ""}`;
+}
+
+const hardList = () => `WHAT VIDEO MODELS GET WRONG\n${HARD_FOR_VIDEO.map((h) => `- ${h}`).join("\n")}`;
+
+const STEP_RULES = `- A step is "sec | what the camera sees", at most 25 words, at least 1 s; sec is the natural time it takes. Name people by name.
+- Easy for a video model: one object per hand; one simple hand action at a time; no finger-by-finger detail; every object used is visible from the start or taken from a place the viewer sees; nothing appears from nowhere.
+- Keep what the step does in the story (who ends up with what, where everyone is), so the steps after it still follow.
+- Each option is the new steps (one or two) that replace the one step; the shot's steps must still add up to at most its limit.`;
+
+/**
+ * "Fix scene", one short call: the scene's notes and failed checks against its script. It finds the steps that must
+ * change, with choices for the reviewer. Nothing is saved until the reviewer picks.
+ */
+export function sceneReviewPrompt(x: SceneFixInput): string {
+  const notes = x.notes.length ? x.notes.map((n, i) => `${i + 1}. ${n.text}${n.where ? ` (${n.where})` : ""}`).join("\n") : "(none)";
+  const failed = x.failed.filter((f) => f.items.length);
+  return `You review scene ${x.sceneId} of a commercial before a video model films it again. Compare the reviewer's notes and the video check with the script, and find the steps of the script that must change.
+
+${sceneBlock(x)}
 THE REVIEWER'S NOTES ON THE TAKE
 ${notes}
 
 WHAT THE VIDEO CHECK FAILED
-${x.failed.length ? x.failed.map((f) => `- ${f}`).join("\n") : "(nothing recorded)"}
-${x.ask.trim() ? `\nTHE REVIEWER ASKS\n${x.ask.trim()}\n` : ""}
-RULES
-- Keep what the scene does in the story: who ends up with what, and where everyone is at the end, so the next shot still follows. Change only what the notes, the failed checks and the reviewer's request need.
-- Write for a video model: one object per hand; one simple hand action at a time; no finger-by-finger detail; every object used is visible from the start of the shot or is taken from a place the viewer sees. Nothing appears from nowhere.
-- Each step is "sec | what the camera sees", at most 25 words, at least 1 s; sec is the natural time it takes. A shot's steps add up to at most its limit above.
-- Name people by name. characterIds lists everyone in the shot.
-- Keep the shot ids; do not add or remove shots.
-- summary: at most 40 words for the reviewer: what you changed and why.
-- notesUsed: the numbers of the notes your new steps now cover. Notes about looks (caps, framing, colours) stay notes: leave them out.
+${failed.length ? failed.map((f) => `${f.take}:\n${f.items.map((t) => `- ${t}`).join("\n")}`).join("\n") : "(nothing recorded)"}
+${x.ask.trim() ? `\nTHE REVIEWER ALSO ASKS\n${x.ask.trim()}\n` : ""}
+${hardList()}
 
-Reply with JSON: {"shots": [{"id": "${x.shots[0]?.id ?? "s1"}", "actionSteps": ["1.5 | ..."], "characterIds": ["${x.characters[0]?.id ?? "c1"}"]}], "summary": "...", "notesUsed": [1]}`;
+Find two kinds of issue, at most one per step:
+- "contradiction": a note (or the reviewer's request) wants something different from what a step says (another person does it, another object, another order). Give ONE option: the step rewritten the way the note wants, made easy for a video model.
+- "hard": a step (as written, or as a note wants it) needs something from the list above, so takes keep failing it. A step that failed in two takes is hard. Give THREE different options, each easy for a video model, that keep the step's purpose (e.g. another way to close the door, or the moment happens off screen).
+Notes about looks only (caps on, colours, fingers, framing, glitches, condensation) are NOT issues: they stay notes for the take. List their numbers in lookNotes.
+
+FOR EACH ISSUE
+- shot, step: the shot id and the number of the step it replaces (as numbered above).
+- note: the number of the note it comes from (0 when it comes from the video check or the request).
+- why: at most 30 words for the reviewer, in plain words: what clashes, or what the model gets wrong.
+- options: each option is a list of new steps.
+
+RULES FOR STEPS
+${STEP_RULES}
+
+summary: at most 30 words for the reviewer. When nothing needs to change, issues is [].
+
+Reply with JSON: {"issues": [{"shot": "${x.shots[0]?.id ?? "s1"}", "step": 1, "kind": "hard", "note": 1, "why": "...", "options": [["1.5 | ..."], ["1 | ...", "1 | ..."], ["1.5 | ..."]]}], "lookNotes": [2], "summary": "..."}`;
+}
+
+export interface BeatOptionsInput extends SceneFixInput {
+  shotId: string;
+  /** the step's number in its shot (1..) */
+  step: number;
+  /** why the step is an issue */
+  why: string;
+  /** the reviewer's own version of the step, to judge ("" = just make new options) */
+  mine: string;
+  /** options the reviewer has already seen and passed over */
+  seen: string[];
+}
+
+/**
+ * "Fix scene", one short call for one issue: judges the reviewer's own version of a step (easy, or too hard for a
+ * video model, then with three simpler versions), or makes three new options when the reviewer wants more.
+ */
+export function beatOptionsPrompt(x: BeatOptionsInput): string {
+  const sh = x.shots.find((s) => s.id === x.shotId);
+  const beat = sh?.steps[x.step - 1];
+  const seen = x.seen.length ? `\nOPTIONS THE REVIEWER ALREADY PASSED OVER (do not repeat them)\n${x.seen.map((o) => `- ${o}`).join("\n")}\n` : "";
+  const task = x.mine.trim()
+    ? `THE REVIEWER'S OWN VERSION OF THE STEP
+${x.mine.trim()}
+
+Judge it: hard = true when it needs anything from the list above, else false.
+- Not hard: why = ""; options = ONE option: the reviewer's version written as steps, keeping their words and intent.
+- Hard: why = what the model will get wrong, at most 30 words; options = THREE different versions that keep the reviewer's intent and are easy for a video model.`
+    : `The reviewer wants new choices: hard = false; why = ""; options = THREE new, different versions of the step, each easy for a video model.`;
+  return `A step of scene ${x.sceneId} of a commercial needs a new version before a video model films it again.
+
+${sceneBlock(x)}
+THE STEP: shot ${x.shotId}, step ${x.step}: ${beat ? `${beat.sec} | ${beat.what}` : "(missing)"}
+THE ISSUE: ${x.why}
+${seen}
+${hardList()}
+
+${task}
+
+RULES FOR STEPS
+${STEP_RULES}
+
+Reply with JSON: {"hard": false, "why": "", "options": [["1.5 | ..."]]}`;
 }
 
 export function revisePrompt(original: string, draft: unknown, issues: string[]): string {

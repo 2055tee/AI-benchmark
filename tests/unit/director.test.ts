@@ -463,32 +463,98 @@ describe("Director pipeline: scenes (one continuous take per scene)", () => {
     expect(back.scriptOriginal).toEqual({});
     expect(() => editSceneScript(id, unit.shot.id, [{ id: "nope", actionSteps: steps, characterIds: [] }])).toThrow(/not a shot of/);
 
-    // "Rewrite with the director": one call from the scene's notes, the failed checks and the reviewer's words; saved straight into the script
-    const { rewriteSceneScript } = await import("@/lib/director/service");
-    const noteId = addNote(id, { shotId: unit.shot.id, text: "She holds too many bottles in one hand" }).id;
-    const videosBefore = directorSnapshot(id)!.shots[0].videos.length;
-    rewriteSceneScript(id, unit.shot.id, "Keep it simple for the hands");
-    await waitIdle(id);
-    const fixed = directorSnapshot(id)!;
-    expect(fixed.run.status).toBe("completed");
-    const edit = fixed.run.config.scriptEdits![shotId];
-    expect(edit.by).toBe("director");
-    expect(edit.summary).toBeTruthy();
-    expect(edit.notesUsed).toEqual([noteId]);
-    expect(fixed.script!.shots.find((x) => x.id === shotId)!.actionSteps[0].what).toContain("one object in each hand");
-    // timing and scenes unchanged; no image or video was made; the call is recorded with its prompt
-    expect(fixed.shots.map((u) => [u.shot.id, u.shot.screenSec])).toEqual(before.shots.map((u) => [u.shot.id, u.shot.screenSec]));
-    expect(fixed.shots[0].videos.length).toBe(videosBefore);
+    // "Fix scene": the notes and the failed checks against the script; choices wait for the reviewer, nothing is saved yet
+    const { fixScene, fixOptions, applySceneFix, discardSceneFix } = await import("@/lib/director/service");
     const { getDb } = await import("@/lib/db/client");
     const { directorSteps } = await import("@/lib/db/schema");
     const { eq } = await import("drizzle-orm");
-    const call = getDb().select().from(directorSteps).where(eq(directorSteps.runId, id)).all().find((x) => x.key === `scriptfix:${unit.shot.id}:1`)!;
+    const noteId = addNote(id, { shotId: unit.shot.id, text: "Krit opens the bottle, not Mai" }).id;
+    const lookId = addNote(id, { shotId: unit.shot.id, text: "Every bottle has its red cap on" }).id;
+    const videosBefore = directorSnapshot(id)!.shots[0].videos.length;
+    // two steps, so the mock director finds step 2 too hard for the video model
+    editSceneScript(id, unit.shot.id, [{ id: shotId, actionSteps: [{ sec: 1.5, what: "Mai takes a bottle from the shelf" }, { sec: 1.5, what: "She pinches two bottles in one hand" }], characterIds: shot.characterIds }]);
+    const stepsBefore = directorSnapshot(id)!.script!.shots.find((x) => x.id === shotId)!.actionSteps;
+    fixScene(id, unit.shot.id, "Keep it simple for the hands");
+    await waitIdle(id);
+    let snap = directorSnapshot(id)!;
+    expect(snap.run.status).toBe("completed");
+    const fix = snap.run.config.sceneFixes![unit.shot.id];
+    const clash = fix.issues.find((i) => i.kind === "contradiction")!;
+    expect(clash.noteId).toBe(noteId);
+    expect(clash.options).toHaveLength(1);
+    expect(fix.lookNoteIds).toEqual([lookId]);
+    // the script, the scenes and the takes are untouched until the reviewer picks
+    expect(snap.script!.shots.find((x) => x.id === shotId)!.actionSteps).toEqual(stepsBefore);
+    expect(snap.run.config.scriptEdits?.[shotId]?.by).toBe("reviewer");
+    expect(snap.shots[0].videos.length).toBe(videosBefore);
+    const call = getDb().select().from(directorSteps).where(eq(directorSteps.runId, id)).all().find((x) => x.key === `scenereview:${unit.shot.id}:1`)!;
     expect(call.status).toBe("success");
-    expect(call.prompt).toContain("She holds too many bottles in one hand");
+    expect(call.prompt).toContain("Krit opens the bottle, not Mai");
     expect(call.prompt).toContain("Keep it simple for the hands");
-    expect(call.prompt).toContain("one object per hand");
-    // the note itself is left as the reviewer wrote it
-    expect(fixed.notes.find((n) => n.id === noteId)!.status).toBe("open");
+    expect(call.prompt).toContain("WHAT VIDEO MODELS GET WRONG");
+
+    const hard = fix.issues.find((i) => i.kind === "hard");
+    expect(hard).toBeTruthy(); // the mock shot has two steps: step 2 is "too hard"
+    const choices: { issueId: string; pick: number | "mine" | "keep" }[] = [{ issueId: clash.id, pick: 0 }];
+    if (hard) {
+      expect(hard.options).toHaveLength(3);
+      // the reviewer's own version, too hard: three simpler versions of it replace the options (a new round)
+      fixOptions(id, unit.shot.id, hard.id, "She pinches both bottles in one hand");
+      await waitIdle(id);
+      let issue = directorSnapshot(id)!.run.config.sceneFixes![unit.shot.id].issues.find((i) => i.id === hard.id)!;
+      expect(issue.mine).toMatchObject({ text: "She pinches both bottles in one hand", hard: true });
+      expect(issue.rounds).toBe(2);
+      expect(issue.options).toHaveLength(3);
+      expect(issue.seen.length).toBe(3);
+      // more options: new ones, never the ones already seen
+      fixOptions(id, unit.shot.id, hard.id, "");
+      await waitIdle(id);
+      issue = directorSnapshot(id)!.run.config.sceneFixes![unit.shot.id].issues.find((i) => i.id === hard.id)!;
+      expect(issue.rounds).toBe(3);
+      expect(issue.options.every((o) => !issue.seen.includes(o.map((s) => `${s.sec} | ${s.what}`).join(" / ")))).toBe(true);
+      // the reviewer's own version, doable: it becomes their choice
+      fixOptions(id, unit.shot.id, hard.id, "She bumps the door shut with her hip");
+      await waitIdle(id);
+      issue = directorSnapshot(id)!.run.config.sceneFixes![unit.shot.id].issues.find((i) => i.id === hard.id)!;
+      expect(issue.mine).toMatchObject({ hard: false, steps: [{ what: "She bumps the door shut with her hip" }] });
+      choices.push({ issueId: hard.id, pick: "mine" });
+    }
+
+    // a step changed by hand since Fix scene looked at it: applying refuses
+    const sh0 = directorSnapshot(id)!.script!.shots.find((x) => x.id === shotId)!;
+    editSceneScript(id, unit.shot.id, [{ id: shotId, actionSteps: [{ sec: 1.5, what: "Something else entirely" }, ...sh0.actionSteps.slice(1)], characterIds: sh0.characterIds }]);
+    expect(() => applySceneFix(id, unit.shot.id, choices, null)).toThrow(/changed since/);
+    editSceneScript(id, unit.shot.id, [{ id: shotId, actionSteps: stepsBefore, characterIds: sh0.characterIds }]);
+
+    // the choices go into the script; the note it covers is "scripted" (out of the take), the looks note goes in
+    const res = applySceneFix(id, unit.shot.id, choices, "video");
+    expect(res.scripted).toBe(1);
+    await waitIdle(id);
+    snap = directorSnapshot(id)!;
+    expect(snap.run.status).toBe("completed");
+    expect(snap.run.config.sceneFixes?.[unit.shot.id]).toBeUndefined();
+    const newSteps = snap.script!.shots.find((x) => x.id === shotId)!.actionSteps;
+    expect(newSteps[0].what).toContain("as the note asks");
+    expect(newSteps.map((x) => x.what)).toEqual(["Mai takes a bottle from the shelf, as the note asks", "She bumps the door shut with her hip"]);
+    expect(snap.run.config.scriptEdits![shotId]).toMatchObject({ by: "director", notesUsed: [noteId] });
+    expect(snap.notes.find((n) => n.id === noteId)!.status).toBe("scripted");
+    expect(snap.notes.find((n) => n.id === lookId)!.status).toBe("rerolled");
+    const fixedTake = snap.shots[0].videos.filter((v) => v.reroll && v.status === "success").at(-1)!;
+    expect(fixedTake.prompt).toContain("Every bottle has its red cap on");
+    expect(fixedTake.prompt).not.toContain("Krit opens the bottle, not Mai");
+    expect(fixedTake.prompt).toContain("as the note asks");
+    expect(fixedTake.prompt).toContain("camera or phone screen overlay");
+    // a re-roll costs what the scene's last take cost
+    expect(snap.shots[0].rerollEstimate.video).toBeGreaterThan(0);
+    // back to the original: the scripted note goes back into the take
+    revertSceneScript(id, unit.shot.id);
+    expect(directorSnapshot(id)!.notes.find((n) => n.id === noteId)!.status).toBe("open");
+    // a proposal can be dropped
+    fixScene(id, unit.shot.id, "");
+    await waitIdle(id);
+    expect(directorSnapshot(id)!.run.config.sceneFixes?.[unit.shot.id]).toBeTruthy();
+    discardSceneFix(id, unit.shot.id);
+    expect(directorSnapshot(id)!.run.config.sceneFixes?.[unit.shot.id]).toBeUndefined();
   });
 });
 

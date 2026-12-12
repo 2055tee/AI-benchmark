@@ -24,7 +24,8 @@ import {
   directorShotsWireSchema,
   editSchema,
   pickSchema,
-  sceneFixWireSchema,
+  sceneReviewWireSchema,
+  beatOptionsWireSchema,
   type EditDecision,
   type CheckResult,
   type DirectorPlanWire,
@@ -47,9 +48,7 @@ import {
   firstShotId,
   unitsOf,
   applyScriptEdits,
-  castFromSteps,
   clipWords,
-  parseStep,
   videoChecklist,
   type Scene,
   adBudget,
@@ -64,7 +63,8 @@ import {
 } from "./script";
 import { REFERENCES_SLOT, fillReferences, takePrompt } from "./assemble";
 import { appendPackshot, clipFrames, stitchWithCuts } from "./stitch";
-import type { DirectorConfig, DirectorPhase, NoteDetail, NoteRef, RefKind } from "./types";
+import type { DirectorConfig, DirectorPhase, NoteDetail, NoteRef, RefKind, SceneFix } from "./types";
+import { normalizeReview, withOptions } from "./scenefix";
 
 // ------------------------------------------------------------------ process state
 
@@ -1249,80 +1249,120 @@ export function rerollUnit(runId: string, unitId: string, mode: RerollMode, pres
 }
 
 /**
- * Step 9, "Rewrite with the director": one short call rewrites the steps (and people) of one scene whose take failed
- * because of its script, from the reviewer's open notes on it, the video check's failed items and the reviewer's own
- * words. The answer is saved straight into the run's script edits (DirectorConfig.scriptEdits); the director's
- * own version stays, so the reviewer can go back to it. No image or video is made.
+ * Step 9, "Fix scene": what one scene's script, its open notes and the failed checks of its last two takes look
+ * like to the director (the input of both calls below).
  */
-export function rewriteScene(runId: string, unitId: string, ask: string): void {
-  launch(runId, async (ctx) => {
-    setPhase(ctx.runId, "review");
-    const raw = await doScript(ctx);
-    const script = applyScriptEdits(raw, ctx.cfg.scriptEdits);
-    const unit = unitsOf(script, ctx.cfg).find((x) => x.id === unitId);
-    if (!unit) throw new Error(`${unitId} is not a scene of this run`);
-    const shotIds = (unit as Scene).shotIds ?? [unit.id];
-    const shots = shotIds.map((id) => script.shots.find((x) => x.id === id)).filter((x): x is ScriptShot => !!x);
-    const first = script.shots.findIndex((x) => x.id === shotIds[0]);
-    const last = script.shots.findIndex((x) => x.id === shotIds.at(-1));
-    const before = script.shots[first - 1];
-    const after = script.shots[last + 1];
-    const name = (id: string) => script.characters.find((c) => c.id === id)?.name ?? id;
-    const db = getDb();
-    const notes = db
-      .select()
-      .from(directorNotes)
-      .where(and(eq(directorNotes.runId, ctx.runId), eq(directorNotes.shotId, unitId)))
-      .orderBy(directorNotes.createdAt)
-      .all()
-      .filter((n) => n.status === "open" || n.status === "failed")
-      .map((n) => ({ id: n.id, text: n.text, detail: (JSON.parse(n.detail || "{}") ?? {}) as NoteDetail }));
-    // the failed items of the scene's latest video check
-    const check = db
-      .select()
-      .from(directorSteps)
-      .where(and(eq(directorSteps.runId, ctx.runId), eq(directorSteps.step, "videocheck"), eq(directorSteps.item, unitId), eq(directorSteps.status, "success")))
-      .orderBy(desc(directorSteps.finishedAt))
-      .get();
-    const failed = ((JSON.parse(check?.output ?? "null") as CheckResult | null)?.items ?? [])
+function fixInput(ctx: Ctx, script: DirectorScript, unitId: string, ask: string) {
+  const unit = unitsOf(script, ctx.cfg).find((x) => x.id === unitId);
+  if (!unit) throw new Error(`${unitId} is not a scene of this run`);
+  const shotIds = (unit as Scene).shotIds ?? [unit.id];
+  const shots = shotIds.map((id) => script.shots.find((x) => x.id === id)).filter((x): x is ScriptShot => !!x);
+  const first = script.shots.findIndex((x) => x.id === shotIds[0]);
+  const last = script.shots.findIndex((x) => x.id === shotIds.at(-1));
+  const before = script.shots[first - 1];
+  const after = script.shots[last + 1];
+  const name = (id: string) => script.characters.find((c) => c.id === id)?.name ?? id;
+  const db = getDb();
+  const notes = db
+    .select()
+    .from(directorNotes)
+    .where(and(eq(directorNotes.runId, ctx.runId), eq(directorNotes.shotId, unitId)))
+    .orderBy(directorNotes.createdAt)
+    .all()
+    .filter((n) => n.status === "open" || n.status === "failed")
+    .map((n) => ({ id: n.id, text: n.text, detail: (JSON.parse(n.detail || "{}") ?? {}) as NoteDetail }));
+  // the failed items of the scene's last two video checks: a step that failed twice is too hard as written
+  const checks = db
+    .select()
+    .from(directorSteps)
+    .where(and(eq(directorSteps.runId, ctx.runId), eq(directorSteps.step, "videocheck"), eq(directorSteps.item, unitId), eq(directorSteps.status, "success")))
+    .orderBy(desc(directorSteps.finishedAt))
+    .limit(2)
+    .all();
+  const failed = checks.map((c, k) => ({
+    take: k === 0 ? "The latest take" : "The take before it",
+    items: ((JSON.parse(c.output ?? "null") as CheckResult | null)?.items ?? [])
       .filter((x) => !x.ok)
       .map((x) => clipWords(`${x.item}${x.note ? ` (${x.note})` : ""}`, 40))
-      .slice(0, 8);
-    const prompt = P.sceneFixPrompt({
-      sceneId: unitId,
-      logline: script.logline,
-      characters: script.characters.map((c) => ({ id: c.id, name: c.name, role: c.role })),
-      shots: shots.map((sh) => ({ id: sh.id, screenSec: sh.screenSec, framing: sh.camera.framing, people: sh.characterIds.map(name), startState: sh.startState, endState: sh.endState, steps: sh.actionSteps })),
-      before: before ? { id: before.id, endState: before.endState } : undefined,
-      after: after ? { id: after.id, startState: after.startState } : undefined,
-      notes: notes.map((n) => ({ text: n.text, where: P.noteWhere(n.detail) })),
-      failed,
-      ask: ask.slice(0, 1000),
-    });
-    const n = db.select().from(directorSteps).where(and(eq(directorSteps.runId, ctx.runId), eq(directorSteps.step, "scriptfix"), eq(directorSteps.item, unitId))).all().length + 1;
+      .slice(0, 8),
+  }));
+  const input: P.SceneFixInput = {
+    sceneId: unitId,
+    logline: script.logline,
+    characters: script.characters.map((c) => ({ id: c.id, name: c.name, role: c.role })),
+    shots: shots.map((sh) => ({ id: sh.id, screenSec: sh.screenSec, framing: sh.camera.framing, people: sh.characterIds.map(name), startState: sh.startState, endState: sh.endState, steps: sh.actionSteps })),
+    before: before ? { id: before.id, endState: before.endState } : undefined,
+    after: after ? { id: after.id, startState: after.startState } : undefined,
+    notes: notes.map((n) => ({ text: n.text, where: P.noteWhere(n.detail) })),
+    failed,
+    ask: ask.slice(0, 1000),
+  };
+  return { input, notes, shots };
+}
+
+/** Saves (or clears) a scene's "Fix scene" proposal in the run's config, read fresh so nothing else is lost. */
+function saveFix(runId: string, unitId: string, fix: SceneFix | null) {
+  const db = getDb();
+  const run = db.select().from(directorRuns).where(eq(directorRuns.id, runId)).get()!;
+  const cfg = JSON.parse(run.config) as DirectorConfig;
+  const fixes = { ...(cfg.sceneFixes ?? {}) };
+  if (fix) fixes[unitId] = fix;
+  else delete fixes[unitId];
+  db.update(directorRuns).set({ config: JSON.stringify({ ...cfg, sceneFixes: fixes }) }).where(eq(directorRuns.id, runId)).run();
+  emit(runId);
+}
+
+const countSteps = (runId: string, name: string, item: string) =>
+  getDb().select().from(directorSteps).where(and(eq(directorSteps.runId, runId), eq(directorSteps.step, name), eq(directorSteps.item, item))).all().length;
+
+/**
+ * Step 9, "Fix scene": one short call reads the scene's script with its open notes and the failed checks of its
+ * last two takes. It finds the steps to change: a note against the script (one option), or a step the video model
+ * cannot do (three options). The proposal waits in DirectorConfig.sceneFixes for the reviewer's choices; the script
+ * is not touched, and no image or video is made.
+ */
+export function reviewScene(runId: string, unitId: string, ask: string): void {
+  launch(runId, async (ctx) => {
+    setPhase(ctx.runId, "review");
+    const script = applyScriptEdits(await doScript(ctx), ctx.cfg.scriptEdits);
+    const { input, notes, shots } = fixInput(ctx, script, unitId, ask);
+    const prompt = P.sceneReviewPrompt(input);
+    const n = countSteps(ctx.runId, "scenereview", unitId) + 1;
     const mockCtx = { scene: { shots: shots.map((sh) => ({ id: sh.id, steps: sh.actionSteps, characterIds: sh.characterIds })), notes: notes.length } };
-    const r = await step(ctx, { key: `scriptfix:${unitId}:${n}`, step: "scriptfix", item: unitId, attempt: n, vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt, estUsd: textEst(ctx, 5000, 2500) }, (id) =>
-      structured(ctx, id, "director_scenefix", prompt, sceneFixWireSchema, [], mockCtx),
+    const r = await step(ctx, { key: `scenereview:${unitId}:${n}`, step: "scenereview", item: unitId, attempt: n, vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt, estUsd: textEst(ctx, 5000, 2500) }, (id) =>
+      structured(ctx, id, "director_scenereview", prompt, sceneReviewWireSchema, [], mockCtx),
     );
-    // the answer, saved over the run's edits (only the scene's own shots; timing stays)
-    const run = db.select().from(directorRuns).where(eq(directorRuns.id, ctx.runId)).get()!;
-    const cfg = JSON.parse(run.config) as DirectorConfig;
-    const edits = { ...(cfg.scriptEdits ?? {}) };
-    const notesUsed = [...new Set(r.output.notesUsed)].filter((k) => k >= 1 && k <= notes.length).map((k) => notes[k - 1].id);
-    let changed = 0;
-    for (const sh of r.output.shots) {
-      if (!shotIds.includes(sh.id)) continue;
-      const steps = sh.actionSteps
-        .map(parseStep)
-        .filter((x): x is NonNullable<typeof x> => !!x)
-        .map((x) => ({ sec: Math.min(10, Math.max(0.5, Math.round(x.sec * 10) / 10)), what: x.what.replace(/\s+/g, " ").slice(0, 400) }))
-        .slice(0, 10);
-      if (!steps.length) continue;
-      edits[sh.id] = { actionSteps: steps, characterIds: castFromSteps(script.characters, steps, sh.characterIds), editedAt: Date.now(), by: "director", summary: r.output.summary.slice(0, 600), notesUsed };
-      changed++;
+    saveFix(ctx.runId, unitId, normalizeReview(r.output, shots.map((sh) => ({ id: sh.id, steps: sh.actionSteps })), notes.map((x) => x.id)));
+  });
+}
+
+/**
+ * Step 9, "Fix scene", one issue: judges the reviewer's own version of a step (doable: it becomes their choice;
+ * too hard: three simpler versions of it replace the options), or makes three new options. One short call.
+ */
+export function beatOptions(runId: string, unitId: string, issueId: string, mine: string): void {
+  const fix = (JSON.parse(getDb().select().from(directorRuns).where(eq(directorRuns.id, runId)).get()?.config ?? "{}") as DirectorConfig).sceneFixes?.[unitId];
+  const issue = fix?.issues.find((i) => i.id === issueId);
+  if (!fix || !issue) throw new Error("This choice is gone; run Fix scene again");
+  launch(runId, async (ctx) => {
+    setPhase(ctx.runId, "review");
+    saveFix(ctx.runId, unitId, { ...fix, pending: issueId });
+    try {
+      const script = applyScriptEdits(await doScript(ctx), ctx.cfg.scriptEdits);
+      const { input, shots } = fixInput(ctx, script, unitId, "");
+      const prompt = P.beatOptionsPrompt({ ...input, shotId: issue.shotId, step: issue.step, why: issue.why, mine, seen: [...issue.seen, ...issue.options.map((o) => o.map((s) => `${s.sec} | ${s.what}`).join(" / "))] });
+      const n = countSteps(ctx.runId, "beatoptions", unitId) + 1;
+      const sh = shots.find((x) => x.id === issue.shotId);
+      const mockCtx = { scene: { shots: sh ? [{ id: sh.id, steps: sh.actionSteps, characterIds: sh.characterIds }] : [], notes: 0 }, step: issue.step, mine };
+      const r = await step(ctx, { key: `beatoptions:${unitId}:${n}`, step: "beatoptions", item: unitId, attempt: n, vendor: ctx.cfg.vendors.script, model: ctx.cfg.models.script, prompt, estUsd: textEst(ctx, 3000, 1000) }, (id) =>
+        structured(ctx, id, "director_beatoptions", prompt, beatOptionsWireSchema, [], mockCtx),
+      );
+      const latest = (JSON.parse(getDb().select().from(directorRuns).where(eq(directorRuns.id, ctx.runId)).get()!.config) as DirectorConfig).sceneFixes?.[unitId] ?? fix;
+      saveFix(ctx.runId, unitId, { ...latest, pending: undefined, issues: latest.issues.map((i) => (i.id === issueId ? withOptions(i, r.output, mine) : i)) });
+    } catch (e) {
+      saveFix(ctx.runId, unitId, { ...fix, pending: undefined });
+      throw e;
     }
-    if (!changed) throw new Error("The director's rewrite had no usable steps; nothing was changed");
-    db.update(directorRuns).set({ config: JSON.stringify({ ...cfg, scriptEdits: edits }) }).where(eq(directorRuns.id, ctx.runId)).run();
   });
 }
 

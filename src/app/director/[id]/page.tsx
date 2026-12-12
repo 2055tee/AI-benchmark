@@ -507,6 +507,7 @@ function FinalAd({ runId, run, script, scriptOriginal, units, stitch, stitches, 
               edits={run.config?.scriptEdits ?? {}}
               original={scriptOriginal}
               sceneNotes={notes.filter((n: any) => n.shotId === sel)}
+              fix={run.config?.sceneFixes?.[sel]}
               active={active}
               onSaved={onAction}
               onReroll={(u, how) => reroll(u, how)}
@@ -532,7 +533,11 @@ function FinalAd({ runId, run, script, scriptOriginal, units, stitch, stitches, 
                         <div className="flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
                             {n.timeSec != null && <span className="text-muted">@ {n.timeSec}s in the ad</span>}
-                            <StatusBadge status={n.status === "rerolled" ? "completed" : n.status === "rerolling" ? "running" : n.status === "failed" ? "failed" : "pending"} />
+                            {n.status === "scripted" ? (
+                              <span className="chip border-sky-700 text-sky-300" title="Fix scene wrote this note into the scene's script; the take follows the script, not the note">in the script</span>
+                            ) : (
+                              <StatusBadge status={n.status === "rerolled" ? "completed" : n.status === "rerolling" ? "running" : n.status === "failed" ? "failed" : "pending"} />
+                            )}
                             <span className="ml-auto flex gap-1">
                               <button className="btn btn-sm" onClick={() => goToNote(n)} title="Open this note in the scene editor above, at its moment">
                                 {n.status === "open" || n.status === "failed" ? <Pencil size={12} /> : <Crosshair size={12} />} {n.status === "open" || n.status === "failed" ? "Edit" : "Go to"}
@@ -574,6 +579,7 @@ function FinalAd({ runId, run, script, scriptOriginal, units, stitch, stitches, 
                     <button className="btn btn-sm" disabled={active} onClick={() => reroll(g.id)}>
                       <RefreshCw size={12} /> Re-roll {g.id}
                       {pending.length > 1 ? ` (${pending.length} notes, one take)` : ""}
+                      {((e) => (e ? ` · ~${(e.video + (modeOf(g.id) === "keyframe" ? e.panel : 0)).toFixed(2)}` : ""))((units ?? []).find((u: any) => u.shot.id === g.id)?.rerollEstimate)}
                     </button>
                   </div>
                 )}

@@ -164,15 +164,29 @@ export const directorPlanWireSchema = directorWireSchema.omit({ shots: true });
 export const directorShotsWireSchema = z.object({ shots: z.array(directorWireShotSchema).min(1) });
 
 /**
- * Step 9, "Rewrite with the director": the director's new steps and people for the shots of one scene whose take
- * failed because of the script. Steps are "sec | what happens" strings like the script's own actionSteps.
+ * Step 9, "Fix scene": the steps of one scene that must change, found from the reviewer's notes and the failed
+ * checks. Each option is the new steps ("sec | what happens" strings) that replace one step. A contradiction has
+ * one option, a step too hard for the video model three.
  */
-export const sceneFixWireSchema = z.object({
-  shots: z.array(z.object({ id: z.string(), actionSteps: z.array(z.string()), characterIds: z.array(z.string()) })).min(1),
+export const sceneReviewWireSchema = z.object({
+  issues: z.array(
+    z.object({
+      shot: z.string(),
+      step: z.number(),
+      kind: z.enum(["contradiction", "hard"]),
+      note: z.number(),
+      why: z.string(),
+      options: z.array(z.array(z.string())),
+    }),
+  ),
+  lookNotes: z.array(z.number()),
   summary: z.string(),
-  notesUsed: z.array(z.number()),
 });
-export type SceneFixWire = z.infer<typeof sceneFixWireSchema>;
+export type SceneReviewWire = z.infer<typeof sceneReviewWireSchema>;
+
+/** Step 9, "Fix scene": the verdict on the reviewer's own version of a step, or new options for it. */
+export const beatOptionsWireSchema = z.object({ hard: z.boolean(), why: z.string(), options: z.array(z.array(z.string())) });
+export type BeatOptionsWire = z.infer<typeof beatOptionsWireSchema>;
 export type DirectorPlanWire = z.infer<typeof directorPlanWireSchema>;
 export type DirectorShotsWire = z.infer<typeof directorShotsWireSchema>;
 
